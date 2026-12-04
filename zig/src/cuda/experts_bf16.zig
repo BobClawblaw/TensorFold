@@ -18,7 +18,9 @@ const Layer = experts.Layer;
 pub const Bf16Experts = struct {
     mod: Module,
     fns: [2][3]Function, // decode, prompt; by Epi
+    swiglu_fns: [2]Function, // decode, prompt; SwiGLU [gate; up]
     resident: [3]usize, // decode blocks the grid may hold: per SM times SMs
+    swiglu_resident: usize,
     pack_fn: Function,
 
     pub const cols = 32; // output columns a block
@@ -29,6 +31,7 @@ pub const Bf16Experts = struct {
     pub const symbols = struct {
         pub const decode = [3][:0]const u8{ "tf_bf16_experts_up", "tf_bf16_experts_down_f32", "tf_bf16_experts_down_bf16" };
         pub const prompt = [3][:0]const u8{ "tf_bf16_experts_prompt_up", "tf_bf16_experts_prompt_down_f32", "tf_bf16_experts_prompt_down_bf16" };
+        pub const swiglu = [2][:0]const u8{ "tf_bf16_experts_swiglu_up", "tf_bf16_experts_prompt_swiglu_up" };
         pub const pack = "tf_bf16_experts_pack";
     };
 
@@ -36,12 +39,15 @@ pub const Bf16Experts = struct {
         if (!kernels.available) return error.BuiltWithoutKernels;
         var mod = try Module.load(d, kernels.experts_bf16);
         errdefer mod.unload();
-        var e: Bf16Experts = .{ .mod = mod, .fns = undefined, .resident = undefined, .pack_fn = try mod.function(symbols.pack) };
+        var e: Bf16Experts = .{ .mod = mod, .fns = undefined, .swiglu_fns = undefined, .resident = undefined, .swiglu_resident = 0, .pack_fn = try mod.function(symbols.pack) };
         for (symbols.decode, symbols.prompt, 0..) |dn, pn, i| {
             e.fns[0][i] = try mod.function(dn);
             e.fns[1][i] = try mod.function(pn);
             e.resident[i] = @max(1, try e.fns[0][i].occupancy(warps * 32, 0)) * sms;
         }
+        e.swiglu_fns[0] = try mod.function(symbols.swiglu[0]);
+        e.swiglu_fns[1] = try mod.function(symbols.swiglu[1]);
+        e.swiglu_resident = @max(1, try e.swiglu_fns[0].occupancy(warps * 32, 0)) * sms;
         return e;
     }
 
@@ -51,14 +57,16 @@ pub const Bf16Experts = struct {
 
     /// One call on a plan of at most `items` items: 16 pairs an item in decode, 64 in a prompt.
     pub fn run(e: *const Bf16Experts, s: Stream, prompt: bool, epi: Epi, in: Rows, l: Layer, p: Plan, out: u64, items: usize, skip: i32) !void {
-        if (!l.relu2 or l.swiglu or l.limit != 0) return error.OptionNotBuilt;
+        if ((l.relu2 == l.swiglu) or l.limit != 0) return error.OptionNotBuilt;
         if (l.width % 32 != 0 or l.dims % 32 != 0) return error.UnexpectedShape; // whole blocks, as pack takes
         const up = epi == .up;
         const kg = (if (up) l.dims else l.width) / 32;
         const nb = (if (up) l.width else l.dims) / cols;
         const ei = @backingInt(epi);
         const units = items * nb;
-        const grid = if (prompt) (units + warps - 1) / warps else @min((units + warps - 1) / warps, e.resident[ei]);
+        const sw = up and l.swiglu;
+        const res = if (sw) e.swiglu_resident else e.resident[ei];
+        const grid = if (prompt) (units + warps - 1) / warps else @min((units + warps - 1) / warps, res);
         if (grid < 1) return;
         var a: launch_.Args = .{};
         a.add(in.x);
@@ -70,7 +78,8 @@ pub const Bf16Experts = struct {
         for ([_]u64{ p.items, p.counts, p.members, out }) |v| a.add(v);
         a.add(@as(i32, @intCast(if (up) l.width else l.dims)));
         a.add(skip);
-        try launch_.launch(e.fns[@intFromBool(prompt)][ei], .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = warps * 32, .y = 1, .z = 1 } }, s, &a);
+        const f = if (sw) e.swiglu_fns[@intFromBool(prompt)] else e.fns[@intFromBool(prompt)][ei];
+        try launch_.launch(f, .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = warps * 32, .y = 1, .z = 1 } }, s, &a);
     }
 
     /// Bytes of `count` experts' blocks for n outputs from k inputs.

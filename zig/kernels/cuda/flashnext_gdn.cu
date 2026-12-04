@@ -5,7 +5,7 @@
 #include "common/reduce.cuh"
 #include "common/act.cuh"
 
-constexpr int NK = 16, NV = 48, DK = 128, DV = 128, TAPS = 4;
+constexpr int NK = 16, NV = 32, DK = 128, DV = 128, TAPS = 4;
 
 static __device__ __forceinline__ float bf(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
 

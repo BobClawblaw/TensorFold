@@ -65,6 +65,17 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
             try nvfp4_tile.run(self.k, pt, self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip);
         },
         .fp8g => try fp8(self.k, self.stream, s.picks, s.mixed, owned.view(), plan, pairs, n, s.y, s.moe_act, s.slots),
+        .bf16 => {
+            const prompt = nvfp4_tile.size(self.k, n) != 16;
+            const tile: usize = if (prompt) 64 else 16;
+            try self.k.router.route(self.stream, picks, pairs, e, tile, plan);
+            const items = cuda.grouped.maxItems(pairs, e, tile);
+            var l = owned.view();
+            l.swiglu = true;
+            l.relu2 = false;
+            try self.k.bf16.run(self.stream, prompt, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, l, plan, s.moe_act, items, skip);
+            try self.k.bf16.run(self.stream, prompt, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, l, plan, s.y, items, skip);
+        },
         else => return error.UnsupportedQuantization,
     }
     if (side != null) try shared.join(self, side, native, n) else try @import("cuda_shared_split.zig").run(self, native, n);
