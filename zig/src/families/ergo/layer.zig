@@ -1,0 +1,318 @@
+//! Single-layer Metal forward pass for Amazon-FMR/Ergo (single-Mac and 2-Mac TB5 RDMA hybrid TP=2/EP=2).
+const std = @import("std");
+const mtl = @import("metal");
+const exl3 = @import("../../core/exl3_projection.zig");
+const pr = @import("../../core/pair.zig");
+const cfg = @import("config.zig");
+const gpu = @import("gpu.zig");
+const kn = @import("kernels.zig");
+const ref = @import("ref.zig");
+const wt = @import("weights.zig");
+
+pub fn encode(
+    cb: mtl.CommandBuffer,
+    enc_ptr: *mtl.ComputeEncoder,
+    K: *const kn.Kernels,
+    c: *const cfg.Config,
+    l: *const wt.LayerWeights,
+    next_norm_buf: mtl.Buffer,
+    next_norm_off: usize,
+    has_next_norm: bool,
+    kv: *const gpu.KvCache,
+    s: *const gpu.Scratch,
+    pair: ?*pr.Pair,
+    world: u32,
+    rank: u32,
+    rows: u32,
+) !void {
+    var enc = enc_ptr.*;
+    defer enc_ptr.* = enc;
+    const H: u32 = c.hidden_size;
+    const hd: u32 = c.head_dim;
+    const qh: u32 = c.qHeads(world, rank).len();
+    const kvh: u32 = c.kvHeads(world, rank).len();
+    const qkv_stride: u32 = (qh + 2 * kvh) * hd;
+    const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+    const qk_scale: f32 = if (l.is_local) 0.0 else ref.qkScale(c.global_attention_scale);
+
+    // 1. Attention: wqkv -> QK-norm + RoPE/NoPE -> Flash GQA -> wo (TP=2 row-sharded -> FP32 partial)
+    K.bf16Linear(enc, s.normed_bf16, 0, l.wqkv, 0, s.qkv_bf16, 0, rows, H, qkv_stride, false);
+    enc.barrier();
+
+    const k_buf = if (l.is_local) kv.local_k else kv.global_k;
+    const v_buf = if (l.is_local) kv.local_v else kv.global_v;
+    const kv_off = if (l.is_local) @as(usize, l.local_idx) * kv.local_layer_stride else @as(usize, l.global_idx) * kv.global_layer_stride;
+    const kv_slot_stride: u32 = if (l.is_local) kv.ring_size else kv.context;
+    const ring_sz: u32 = if (l.is_local) kv.ring_size else 0;
+
+    enc.setPipeline(K.qk_norm_rope);
+    enc.setBuffer(s.qkv_bf16, 0, 0);
+    enc.setBuffer(l.norms_buf, l.q_norm_off, 1);
+    enc.setBuffer(l.norms_buf, l.k_norm_off, 2);
+    enc.setBuffer(s.cos_sin, 0, 3);
+    enc.setBuffer(s.positions, 0, 4);
+    enc.setBuffer(s.slots, 0, 5);
+    enc.setBuffer(s.q_bf16, 0, 6);
+    enc.setBuffer(k_buf, kv_off, 7);
+    enc.setBuffer(v_buf, kv_off, 8);
+    enc.setValue(kn.QkArgs{
+        .rows = rows,
+        .num_heads = qh,
+        .num_kv_heads = kvh,
+        .head_dim = hd,
+        .qkv_stride = qkv_stride,
+        .use_rope = @intFromBool(l.is_local),
+        .ring_size = ring_sz,
+        .kv_slot_stride = kv_slot_stride,
+        .eps = c.rms_norm_eps,
+        .qk_scale = qk_scale,
+    }, 9);
+    enc.dispatchGroups(.{ .width = qh + kvh, .height = rows }, .{ .width = 32 });
+    enc.barrier();
+
+    enc.setPipeline(K.flash_attn);
+    enc.setBuffer(s.q_bf16, 0, 0);
+    enc.setBuffer(k_buf, kv_off, 1);
+    enc.setBuffer(v_buf, kv_off, 2);
+    enc.setBuffer(s.seq_lens, 0, 3);
+    enc.setBuffer(s.slots, 0, 4);
+    enc.setBuffer(s.attn_out_bf16, 0, 5);
+    enc.setValue(kn.AttnArgs{
+        .rows = rows,
+        .num_heads = qh,
+        .num_kv_heads = kvh,
+        .ring_size = ring_sz,
+        .sliding_window = if (l.is_local) c.local_attention_window else 0,
+        .kv_slot_stride = kv_slot_stride,
+        .scale = attn_scale,
+    }, 6);
+    enc.dispatchGroups(.{ .width = qh, .height = rows }, .{ .width = 128 });
+    enc.barrier();
+
+    // 2. Output projection wo -> pair.part() (or s.delta_f32) + Spherical Residual Boundary 1 -> ffn_norm
+    const attn_dst_buf = if (pair) |p| p.part().buf else s.delta_f32;
+    const attn_dst_off = if (pair) |p| p.part().off else 0;
+    K.bf16Linear(enc, s.attn_out_bf16, 0, l.wo, 0, attn_dst_buf, attn_dst_off, rows, qh * hd, H, true);
+    enc.barrier();
+
+    if (pair) |p| {
+        enc.end();
+        const ex = p.beginEventExchange(cb, @as(usize, rows) * H * 4);
+        enc = cb.compute(.serial);
+        K.residualPair(
+            enc,
+            ex,
+            l.norms_buf,
+            l.post_attn_norm_off,
+            l.norms_buf,
+            l.post_attn_norm_off,
+            l.norms_buf,
+            l.post_attn_scale_off,
+            l.norms_buf,
+            l.ffn_norm_off,
+            s.res_f32,
+            s.normed_bf16,
+            rows,
+            H,
+            false,
+            true,
+            c.rms_norm_eps,
+        );
+    } else {
+        encodeResidualSingle(enc, K, s.delta_f32, s.shared_f32, l.norms_buf, l.post_attn_norm_off, l.norms_buf, l.post_attn_norm_off, l.norms_buf, l.post_attn_scale_off, l.norms_buf, l.ffn_norm_off, s.res_f32, s.normed_bf16, rows, H, false, true, c.rms_norm_eps);
+    }
+    enc.barrier();
+
+    // 3. Feed-Forward: L0 Dense ReLU^2 (TP=2) or L1..L63 MoE (EP=2) + Shared Expert (TP=2)
+    if (!l.is_moe) {
+        const dense_w = c.denseCols(world, rank).len();
+        K.bf16Linear(enc, s.normed_bf16, 0, l.ffn_up, 0, s.dense_act_bf16, 0, rows, H, dense_w, false);
+        enc.barrier();
+        const cnt: u32 = rows * dense_w;
+        enc.setPipeline(K.relu2);
+        enc.setBuffer(s.dense_act_bf16, 0, 0);
+        enc.setBuffer(s.dense_act_bf16, 0, 1);
+        enc.setValue(cnt, 2);
+        enc.dispatchThreads(.{ .width = cnt }, .{ .width = 256 });
+        enc.barrier();
+
+        const dn_buf = if (pair) |p| p.part().buf else s.delta_f32;
+        const dn_off = if (pair) |p| p.part().off else 0;
+        K.bf16Linear(enc, s.dense_act_bf16, 0, l.ffn_down, 0, dn_buf, dn_off, rows, dense_w, H, true);
+        enc.barrier();
+
+        if (pair) |p| {
+            enc.end();
+            const ex = p.beginEventExchange(cb, @as(usize, rows) * H * 4);
+            enc = cb.compute(.serial);
+            K.residualPair(enc, ex, l.norms_buf, l.post_ffn_norm_off, l.norms_buf, l.post_ffn_norm_off, l.norms_buf, l.post_ffn_scale_off, next_norm_buf, next_norm_off, s.res_f32, s.normed_bf16, rows, H, false, has_next_norm, c.rms_norm_eps);
+        } else {
+            encodeResidualSingle(enc, K, s.delta_f32, s.shared_f32, l.norms_buf, l.post_ffn_norm_off, l.norms_buf, l.post_ffn_norm_off, l.norms_buf, l.post_ffn_scale_off, next_norm_buf, next_norm_off, s.res_f32, s.normed_bf16, rows, H, false, has_next_norm, c.rms_norm_eps);
+        }
+        enc.barrier();
+        return;
+    }
+
+    // 3a. Router (replicated: identical top-8 IDs and weights on both Macs)
+    enc.setPipeline(K.router);
+    enc.setBuffer(s.normed_bf16, 0, 0);
+    enc.setBuffer(l.norms_buf, l.gate_t_off, 1);
+    enc.setBuffer(l.norms_buf, l.router_bias_off, 2);
+    enc.setBuffer(s.router_ids, 0, 3);
+    enc.setBuffer(s.router_w, 0, 4);
+    enc.setValue(kn.RouterArgs{
+        .rows = rows,
+        .hidden = H,
+        .n_experts = c.num_experts,
+        .top_k = c.num_experts_per_tok,
+        .routed_scale = c.moe_routed_scaling_factor,
+    }, 5);
+    enc.dispatchGroups(.{ .width = 1, .height = rows }, .{ .width = 256 });
+    enc.barrier();
+
+    // 3b. Routed Experts (EP=2: only [e_lo, e_hi) run locally) -> per-expert RMSNorm + FP32 partial
+    const ep = c.expertRange(world, rank);
+    const pairs: u32 = rows * c.num_experts_per_tok;
+    const inter: u32 = c.moe_intermediate_size;
+    switch (l.routed) {
+        .exl3 => |*xm| {
+            xm.useResources(enc);
+            enc.setPipeline(K.ep_local_ids);
+            enc.setBuffer(s.router_ids, 0, 0);
+            enc.setBuffer(s.router_local_ids, 0, 1);
+            enc.setValue(kn.EpFilterArgs{ .pairs = pairs, .e_lo = xm.e_lo, .e_hi = xm.e_hi }, 2);
+            enc.dispatchThreads(.{ .width = pairs }, .{ .width = 256 });
+            enc.barrier();
+
+            try exl3.encodeIndexedRoute32(&K.exl3_pipes, enc, xm.upExperts(c), .{ .buffer = s.normed_bf16 }, .{ .buffer = s.moe_act_bf16 }, .{ .buffer = s.exl3_scratch }, .{
+                .count = pairs,
+                .x_stride = H,
+                .y_stride = inter,
+                .output = .bf16,
+                .routes = .{ .ids = .{ .buffer = s.router_local_ids }, .repeat = c.num_experts_per_tok },
+            });
+            enc.barrier();
+
+            const act_cnt: u32 = pairs * inter;
+            enc.setPipeline(K.relu2);
+            enc.setBuffer(s.moe_act_bf16, 0, 0);
+            enc.setBuffer(s.moe_act_bf16, 0, 1);
+            enc.setValue(act_cnt, 2);
+            enc.dispatchThreads(.{ .width = act_cnt }, .{ .width = 256 });
+            enc.barrier();
+
+            try exl3.encodeIndexedRoute32(&K.exl3_pipes, enc, xm.downExperts(c), .{ .buffer = s.moe_act_bf16 }, .{ .buffer = s.moe_out_f32 }, .{ .buffer = s.exl3_scratch }, .{
+                .count = pairs,
+                .x_stride = inter,
+                .y_stride = H,
+                .output = .f32,
+                .routes = .{ .ids = .{ .buffer = s.router_local_ids }, .repeat = 1 },
+            });
+            enc.barrier();
+        },
+        .mxfp4 => |*mm| {
+            enc.setPipeline(K.mxfp4_routed);
+            enc.setBuffer(s.normed_bf16, 0, 0);
+            enc.setBuffer(mm.up_blocks, 0, 1);
+            enc.setBuffer(mm.up_scales, 0, 2);
+            enc.setBuffer(s.router_ids, 0, 3);
+            enc.setBuffer(s.moe_act_bf16, 0, 4);
+            enc.setValue(kn.Mxfp4Args{ .rows = rows, .top_k = c.num_experts_per_tok, .k = H, .n = inter, .e_lo = mm.e_lo, .e_hi = mm.e_hi, .apply_relu2 = 1, .out_f32 = 0 }, 5);
+            enc.dispatchGroups(.{ .width = (inter + 3) / 4, .height = c.num_experts_per_tok, .depth = rows }, .{ .width = 128 });
+            enc.barrier();
+
+            enc.setPipeline(K.mxfp4_routed);
+            enc.setBuffer(s.moe_act_bf16, 0, 0);
+            enc.setBuffer(mm.down_blocks, 0, 1);
+            enc.setBuffer(mm.down_scales, 0, 2);
+            enc.setBuffer(s.router_ids, 0, 3);
+            enc.setBuffer(s.moe_out_f32, 0, 4);
+            enc.setValue(kn.Mxfp4Args{ .rows = rows, .top_k = c.num_experts_per_tok, .k = inter, .n = H, .e_lo = mm.e_lo, .e_hi = mm.e_hi, .apply_relu2 = 0, .out_f32 = 1 }, 5);
+            enc.dispatchGroups(.{ .width = (H + 3) / 4, .height = c.num_experts_per_tok, .depth = rows }, .{ .width = 128 });
+            enc.barrier();
+        },
+        .none => return error.MissingRoutedWeights,
+    }
+
+    const moe_dst_buf = if (pair) |p| p.part().buf else s.delta_f32;
+    const moe_dst_off = if (pair) |p| p.part().off else 0;
+    enc.setPipeline(K.combine);
+    enc.setBuffer(s.moe_out_f32, 0, 0);
+    enc.setBuffer(s.router_ids, 0, 1);
+    enc.setBuffer(s.router_w, 0, 2);
+    enc.setBuffer(l.norms_buf, l.expert_norm_off, 3);
+    enc.setBuffer(moe_dst_buf, moe_dst_off, 4);
+    enc.setValue(kn.CombineArgs{ .rows = rows, .hidden = H, .top_k = c.num_experts_per_tok, .e_lo = ep.lo, .e_hi = ep.hi, .eps = c.rms_norm_eps }, 5);
+    enc.dispatchGroups(.{ .width = 1, .height = rows }, .{ .width = 256 });
+    enc.barrier();
+
+    // 3c. Shared Expert (TP=2): writes FP32 partial right after routed partial in pair.part() (single RDMA exchange!)
+    const sh_w = c.sharedCols(world, rank).len();
+    K.bf16Linear(enc, s.normed_bf16, 0, l.ffn_up, 0, s.dense_act_bf16, 0, rows, H, sh_w, false);
+    enc.barrier();
+    const sh_cnt: u32 = rows * sh_w;
+    enc.setPipeline(K.relu2);
+    enc.setBuffer(s.dense_act_bf16, 0, 0);
+    enc.setBuffer(s.dense_act_bf16, 0, 1);
+    enc.setValue(sh_cnt, 2);
+    enc.dispatchThreads(.{ .width = sh_cnt }, .{ .width = 256 });
+    enc.barrier();
+
+    const sh_dst_buf = if (pair) |p| p.part().buf else s.shared_f32;
+    const sh_dst_off = if (pair) |p| p.part().off + @as(usize, rows) * H * 4 else 0;
+    K.bf16Linear(enc, s.dense_act_bf16, 0, l.ffn_down, 0, sh_dst_buf, sh_dst_off, rows, sh_w, H, true);
+    enc.barrier();
+
+    // 3d. Batched RDMA exchange of [routed_partial, shared_partial] + Spherical Residual Boundary 2
+    if (pair) |p| {
+        enc.end();
+        const ex = p.beginEventExchange(cb, 2 * @as(usize, rows) * H * 4);
+        enc = cb.compute(.serial);
+        K.residualPair(enc, ex, l.norms_buf, l.shared_norm_off, l.norms_buf, l.post_ffn_norm_off, l.norms_buf, l.post_ffn_scale_off, next_norm_buf, next_norm_off, s.res_f32, s.normed_bf16, rows, H, true, has_next_norm, c.rms_norm_eps);
+    } else {
+        encodeResidualSingle(enc, K, s.delta_f32, s.shared_f32, l.norms_buf, l.shared_norm_off, l.norms_buf, l.post_ffn_norm_off, l.norms_buf, l.post_ffn_scale_off, next_norm_buf, next_norm_off, s.res_f32, s.normed_bf16, rows, H, true, has_next_norm, c.rms_norm_eps);
+    }
+    enc.barrier();
+}
+
+fn encodeResidualSingle(
+    enc: mtl.ComputeEncoder,
+    K: *const kn.Kernels,
+    branch_f32: mtl.Buffer,
+    shared_f32: mtl.Buffer,
+    shared_scale: mtl.Buffer,
+    shared_scale_off: usize,
+    post_w: mtl.Buffer,
+    post_w_off: usize,
+    res_scale: mtl.Buffer,
+    res_scale_off: usize,
+    next_w: mtl.Buffer,
+    next_w_off: usize,
+    residual: mtl.Buffer,
+    next_in: mtl.Buffer,
+    rows: u32,
+    hidden: u32,
+    has_shared: bool,
+    has_next: bool,
+    eps: f32,
+) void {
+    enc.setPipeline(K.residual_single);
+    enc.setBuffer(branch_f32, 0, 0);
+    enc.setBuffer(shared_f32, 0, 1);
+    enc.setBuffer(shared_scale, shared_scale_off, 2);
+    enc.setBuffer(post_w, post_w_off, 3);
+    enc.setBuffer(res_scale, res_scale_off, 4);
+    enc.setBuffer(next_w, next_w_off, 5);
+    enc.setBuffer(residual, 0, 6);
+    enc.setBuffer(next_in, 0, 7);
+    enc.setValue(kn.ResidualArgs{
+        .rows = rows,
+        .hidden = hidden,
+        .has_shared = @intFromBool(has_shared),
+        .has_next_norm = @intFromBool(has_next),
+        .rank = 0,
+        .x_seq = 0,
+        .eps = eps,
+    }, 8);
+    enc.dispatchGroups(.{ .width = 1, .height = rows }, .{ .width = 256 });
+}

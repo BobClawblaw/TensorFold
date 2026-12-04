@@ -1,0 +1,242 @@
+//! Compiled Metal pipelines and typed dispatch helpers for Amazon-FMR/Ergo.
+const std = @import("std");
+const mtl = @import("metal");
+const sources = @import("kernel_sources");
+const exl3 = @import("../../core/exl3_projection.zig");
+const pr = @import("../../core/pair.zig");
+
+pub const EmbedArgs = extern struct { rows: u32, hidden: u32, embed_f32: u32, eps: f32 };
+pub const QkArgs = extern struct {
+    rows: u32,
+    num_heads: u32,
+    num_kv_heads: u32,
+    head_dim: u32,
+    qkv_stride: u32,
+    use_rope: u32,
+    ring_size: u32,
+    kv_slot_stride: u32,
+    eps: f32,
+    qk_scale: f32,
+};
+pub const AttnArgs = extern struct {
+    rows: u32,
+    num_heads: u32,
+    num_kv_heads: u32,
+    ring_size: u32,
+    sliding_window: u32,
+    kv_slot_stride: u32,
+    scale: f32,
+    pad: f32 = 0,
+};
+pub const LinearArgs = extern struct { rows: u32, k: u32, n: u32, out_f32: u32 };
+pub const ResidualArgs = extern struct {
+    rows: u32,
+    hidden: u32,
+    has_shared: u32,
+    has_next_norm: u32,
+    rank: u32,
+    x_seq: u32,
+    eps: f32,
+    pad: f32 = 0,
+};
+pub const RouterArgs = extern struct {
+    rows: u32,
+    hidden: u32,
+    n_experts: u32,
+    top_k: u32,
+    routed_scale: f32,
+    pad0: f32 = 0,
+    pad1: f32 = 0,
+    pad2: f32 = 0,
+};
+pub const EpFilterArgs = extern struct { pairs: u32, e_lo: u32, e_hi: u32, pad: u32 = 0 };
+pub const Mxfp4Args = extern struct {
+    rows: u32,
+    top_k: u32,
+    k: u32,
+    n: u32,
+    e_lo: u32,
+    e_hi: u32,
+    apply_relu2: u32,
+    out_f32: u32,
+};
+pub const CombineArgs = extern struct { rows: u32, hidden: u32, top_k: u32, e_lo: u32, e_hi: u32, eps: f32 };
+
+pub const Kernels = struct {
+    embed_norm: mtl.Pipeline,
+    qk_norm_rope: mtl.Pipeline,
+    flash_attn: mtl.Pipeline,
+    bf16_linear: mtl.Pipeline,
+    bf16_gemm: mtl.Pipeline,
+    residual_single: mtl.Pipeline,
+    residual_pair: mtl.Pipeline,
+    f32_to_bf16: mtl.Pipeline,
+    argmax_single: mtl.Pipeline,
+    pair_argmax: mtl.Pipeline,
+    pair_pick: mtl.Pipeline,
+    router: mtl.Pipeline,
+    relu2: mtl.Pipeline,
+    ep_local_ids: mtl.Pipeline,
+    mxfp4_routed: mtl.Pipeline,
+    combine: mtl.Pipeline,
+    exl3_pipes: exl3.Pipelines,
+
+    pub fn load(device: mtl.Device) !Kernels {
+        const pool = mtl.objc.Pool.push();
+        defer pool.pop();
+        const core_lib = try mtl.Library.fromSource(device, sources.ergo_core, mtl.CompileOptions.mlx());
+        defer core_lib.deinit();
+        const moe_lib = try mtl.Library.fromSource(device, sources.ergo_moe, mtl.CompileOptions.mlx());
+        defer moe_lib.deinit();
+
+        const embed_norm = try mtl.Pipeline.init(device, core_lib, "ergo_embed_norm", false);
+        errdefer embed_norm.deinit();
+        const qk_norm_rope = try mtl.Pipeline.init(device, core_lib, "ergo_qk_norm_rope", false);
+        errdefer qk_norm_rope.deinit();
+        const flash_attn = try mtl.Pipeline.init(device, core_lib, "ergo_flash_attn", false);
+        errdefer flash_attn.deinit();
+        const bf16_linear = try mtl.Pipeline.init(device, core_lib, "ergo_bf16_linear", false);
+        errdefer bf16_linear.deinit();
+        const bf16_gemm = try mtl.Pipeline.init(device, core_lib, "ergo_bf16_gemm", false);
+        errdefer bf16_gemm.deinit();
+        const residual_single = try mtl.Pipeline.init(device, core_lib, "ergo_residual_norm_single", false);
+        errdefer residual_single.deinit();
+        const residual_pair = try mtl.Pipeline.init(device, core_lib, "ergo_pair_residual_norm", false);
+        errdefer residual_pair.deinit();
+        const f32_to_bf16 = try mtl.Pipeline.init(device, core_lib, "ergo_f32_to_bf16", false);
+        errdefer f32_to_bf16.deinit();
+        const argmax_single = try mtl.Pipeline.init(device, core_lib, "ergo_argmax_single", false);
+        errdefer argmax_single.deinit();
+        const pair_argmax = try mtl.Pipeline.init(device, core_lib, "ergo_pair_argmax", false);
+        errdefer pair_argmax.deinit();
+        const pair_pick = try mtl.Pipeline.init(device, core_lib, "ergo_pair_pick", false);
+        errdefer pair_pick.deinit();
+
+        const router = try mtl.Pipeline.init(device, moe_lib, "ergo_router", false);
+        errdefer router.deinit();
+        const relu2 = try mtl.Pipeline.init(device, moe_lib, "ergo_relu2_bf16", false);
+        errdefer relu2.deinit();
+        const ep_local_ids = try mtl.Pipeline.init(device, moe_lib, "ergo_ep_local_ids", false);
+        errdefer ep_local_ids.deinit();
+        const mxfp4_routed = try mtl.Pipeline.init(device, moe_lib, "ergo_mxfp4_routed", false);
+        errdefer mxfp4_routed.deinit();
+        const combine = try mtl.Pipeline.init(device, moe_lib, "ergo_expert_rmsnorm_combine_f32", false);
+        errdefer combine.deinit();
+
+        var exl3_pipes = try exl3.Pipelines.load(device);
+        errdefer exl3_pipes.deinit();
+
+        return .{
+            .embed_norm = embed_norm,
+            .qk_norm_rope = qk_norm_rope,
+            .flash_attn = flash_attn,
+            .bf16_linear = bf16_linear,
+            .bf16_gemm = bf16_gemm,
+            .residual_single = residual_single,
+            .residual_pair = residual_pair,
+            .f32_to_bf16 = f32_to_bf16,
+            .argmax_single = argmax_single,
+            .pair_argmax = pair_argmax,
+            .pair_pick = pair_pick,
+            .router = router,
+            .relu2 = relu2,
+            .ep_local_ids = ep_local_ids,
+            .mxfp4_routed = mxfp4_routed,
+            .combine = combine,
+            .exl3_pipes = exl3_pipes,
+        };
+    }
+
+    pub fn deinit(k: *Kernels) void {
+        k.embed_norm.deinit();
+        k.qk_norm_rope.deinit();
+        k.flash_attn.deinit();
+        k.bf16_linear.deinit();
+        k.bf16_gemm.deinit();
+        k.residual_single.deinit();
+        k.residual_pair.deinit();
+        k.f32_to_bf16.deinit();
+        k.argmax_single.deinit();
+        k.pair_argmax.deinit();
+        k.pair_pick.deinit();
+        k.router.deinit();
+        k.relu2.deinit();
+        k.ep_local_ids.deinit();
+        k.mxfp4_routed.deinit();
+        k.combine.deinit();
+        k.exl3_pipes.deinit();
+    }
+
+    pub fn bf16Linear(
+        k: *const Kernels,
+        e: mtl.ComputeEncoder,
+        x: mtl.Buffer,
+        x_off: usize,
+        w: mtl.Buffer,
+        w_off: usize,
+        y: mtl.Buffer,
+        y_off: usize,
+        rows: u32,
+        in_k: u32,
+        out_n: u32,
+        out_f32: bool,
+    ) void {
+        const args: LinearArgs = .{ .rows = rows, .k = in_k, .n = out_n, .out_f32 = @intFromBool(out_f32) };
+        if (rows > 8) {
+            e.setPipeline(k.bf16_gemm);
+            e.setBuffer(x, x_off, 0);
+            e.setBuffer(w, w_off, 1);
+            e.setBuffer(y, y_off, 2);
+            e.setValue(args, 3);
+            e.dispatchGroups(.{ .width = (out_n + 31) / 32, .height = (rows + 31) / 32 }, .{ .width = 128 });
+        } else {
+            e.setPipeline(k.bf16_linear);
+            e.setBuffer(x, x_off, 0);
+            e.setBuffer(w, w_off, 1);
+            e.setBuffer(y, y_off, 2);
+            e.setValue(args, 3);
+            e.dispatchGroups(.{ .width = (out_n + 3) / 4, .height = rows }, .{ .width = 128 });
+        }
+    }
+
+    pub fn residualPair(
+        k: *const Kernels,
+        e: mtl.ComputeEncoder,
+        ex: pr.Pair.Exchange,
+        shared_scale: mtl.Buffer,
+        shared_scale_off: usize,
+        post_w: mtl.Buffer,
+        post_w_off: usize,
+        res_scale: mtl.Buffer,
+        res_scale_off: usize,
+        next_w: mtl.Buffer,
+        next_w_off: usize,
+        residual: mtl.Buffer,
+        next_in: mtl.Buffer,
+        rows: u32,
+        hidden: u32,
+        has_shared: bool,
+        has_next: bool,
+        eps: f32,
+    ) void {
+        e.setPipeline(k.residual_pair);
+        e.setBuffer(ex.wbuf, ex.send_off, 0);
+        e.setBuffer(ex.wbuf, ex.recv_off, 1);
+        e.setBuffer(shared_scale, shared_scale_off, 2);
+        e.setBuffer(post_w, post_w_off, 3);
+        e.setBuffer(res_scale, res_scale_off, 4);
+        e.setBuffer(next_w, next_w_off, 5);
+        e.setBuffer(residual, 0, 6);
+        e.setBuffer(next_in, 0, 7);
+        e.setValue(ResidualArgs{
+            .rows = rows,
+            .hidden = hidden,
+            .has_shared = @intFromBool(has_shared),
+            .has_next_norm = @intFromBool(has_next),
+            .rank = ex.rank,
+            .x_seq = @truncate(ex.x),
+            .eps = eps,
+        }, 8);
+        e.dispatchGroups(.{ .width = 1, .height = rows }, .{ .width = 256 });
+    }
+};

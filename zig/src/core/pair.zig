@@ -95,6 +95,8 @@ pub const Pair = struct {
     rd: fabric.rdma.Rdma,
     win: []u8,
     wbuf: mtl.Buffer,
+    post_ev: ?mtl.SharedEvent = null,
+    land_ev: ?mtl.SharedEvent = null,
     add_rms: mtl.Pipeline,
     argmax_pipe: mtl.Pipeline,
     pick_pipe: mtl.Pipeline,
@@ -124,6 +126,10 @@ pub const Pair = struct {
         const win = rd.window();
         const lib_m = try mtl.Library.fromSource(device, sources.core_pair, mtl.CompileOptions.mlx());
         defer lib_m.deinit();
+        const post_ev = try device.sharedEvent();
+        errdefer post_ev.deinit();
+        const land_ev = try device.sharedEvent();
+        errdefer land_ev.deinit();
         const p = try gpa.create(Pair);
         p.* = .{
             .benchmark_allocator = gpa,
@@ -134,7 +140,9 @@ pub const Pair = struct {
             .peer_probe = failure.probe(ep),
             .rd = rd,
             .win = win,
-            .wbuf = try device.bufferNoCopy(win.ptr, win.len, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked),
+            .wbuf = try device.bufferNoCopy(win.ptr, win.len, mtl.ResourceOptions.shared),
+            .post_ev = post_ev,
+            .land_ev = land_ev,
             .add_rms = try mtl.Pipeline.init(device, lib_m, "pair_add_rms", false),
             .argmax_pipe = try mtl.Pipeline.init(device, lib_m, "pair_argmax", false),
             .pick_pipe = try mtl.Pipeline.init(device, lib_m, "pair_pick", false),
@@ -153,6 +161,8 @@ pub const Pair = struct {
         p.rd.flush() catch {};
         p.stop.store(true, .release);
         if (p.thread) |t| t.join();
+        if (p.post_ev) |ev| ev.deinit();
+        if (p.land_ev) |ev| ev.deinit();
         p.ep.deinit();
         if (p.benchmark_allocator) |a| if (p.benchmark_group) |b| a.free(b);
     }
@@ -172,6 +182,30 @@ pub const Pair = struct {
     /// Where the next exchange's part goes (rows x width fp32, rows packed): the producer writes it here.
     pub fn part(p: *const Pair) Ref {
         return .{ .buf = p.wbuf, .off = p.l.send(p.x + 1) };
+    }
+
+    /// Buffer offsets for a custom GPU-fused RDMA exchange (such as Ergo's spherical residual).
+    pub const Exchange = struct {
+        x: u64,
+        wbuf: mtl.Buffer,
+        send_off: usize,
+        recv_off: usize,
+        rank: u32,
+    };
+
+    /// Queue an exchange already written to `part()`, flushing via SharedEvent for full Apple Silicon cache coherency.
+    pub fn beginEventExchange(p: *Pair, cb: mtl.CommandBuffer, bytes: usize) Exchange {
+        _ = p.queue(bytes);
+        const x = p.x;
+        if (p.post_ev) |ev| cb.signal(ev, x);
+        if (p.land_ev) |ev| cb.waitFor(ev, x);
+        return .{
+            .x = x,
+            .wbuf = p.wbuf,
+            .send_off = p.l.send(x),
+            .recv_off = p.l.recv(x),
+            .rank = p.rank,
+        };
     }
 
     fn queue(p: *Pair, bytes: usize) u32 {
@@ -295,11 +329,19 @@ pub const Pair = struct {
     /// Each exchange the GPU posts goes to the peer, then its flag; a failed link lands its own flags (no GPU hang).
     fn service(p: *Pair) void {
         raise();
-        var next_x: u32 = 1;
+        var next_x64: u64 = 1;
         var idle: usize = 0;
         var beat_at: u64 = 0;
         var probe_at: u64 = 0;
+        var landed: u64 = 0;
         while (!p.stop.load(.acquire)) {
+            const cur_flag = @atomicLoad(u64, p.word64(p.l.flags() + FLAG), .acquire);
+            if (cur_flag > landed) {
+                landed = cur_flag;
+                if (p.land_ev) |ev| ev.set(landed);
+                idle = 0;
+            }
+            const next_x: u32 = @truncate(next_x64);
             const now = platform.c.mach_absolute_time();
             if (now -% probe_at >= 24_000) {
                 probe_at = now;
@@ -315,7 +357,8 @@ pub const Pair = struct {
                 };
             }
             const posted = @atomicLoad(u32, p.word32(p.l.sync()), .acquire);
-            if (!reached(posted, next_x) or !reached(p.queued.load(.acquire), next_x)) {
+            const ev_posted = if (p.post_ev) |ev| ev.value() >= next_x64 else false;
+            if ((!reached(posted, next_x) and !ev_posted) or !reached(p.queued.load(.acquire), next_x)) {
                 idle += 1;
                 if (idle > 1_000_000) {
                     const ts: platform.c.timespec = .{ .sec = 0, .nsec = 20_000 };
@@ -324,12 +367,15 @@ pub const Pair = struct {
                 continue;
             }
             idle = 0;
-            if (!p.failed.load(.acquire)) p.ep.writeSignalFrom(p.peer, p.l.send(next_x), p.l.recv(next_x), p.bytes[next_x % JOBS], p.l.flags() + FLAG, next_x) catch |err| {
-                std.log.err("pair rank {d}: exchange {d} failed: {s}", .{ p.rank, next_x, @errorName(err) });
+            if (!p.failed.load(.acquire)) p.ep.writeSignalFrom(p.peer, p.l.send(next_x64), p.l.recv(next_x64), p.bytes[next_x % JOBS], p.l.flags() + FLAG, next_x64) catch |err| {
+                std.log.err("pair rank {d}: exchange {d} failed: {s}", .{ p.rank, next_x64, @errorName(err) });
                 failure.note(p, err);
             };
-            if (p.failed.load(.acquire)) @atomicStore(u64, p.word64(p.l.flags() + FLAG), next_x, .release);
-            next_x +%= 1;
+            if (p.failed.load(.acquire)) {
+                @atomicStore(u64, p.word64(p.l.flags() + FLAG), next_x64, .release);
+                if (p.land_ev) |ev| ev.set(next_x64);
+            }
+            next_x64 += 1;
         }
     }
 };

@@ -1,0 +1,199 @@
+//! Full 64-layer Amazon-FMR/Ergo Metal model supporting single-Mac and 2-Mac TB5 RDMA (TP=2/EP=2).
+const std = @import("std");
+const mtl = @import("metal");
+const pr = @import("../../core/pair.zig");
+const cfg = @import("config.zig");
+const gpu = @import("gpu.zig");
+const kn = @import("kernels.zig");
+const ly = @import("layer.zig");
+const ref = @import("ref.zig");
+const sr = @import("shard_reader.zig");
+const wt = @import("weights.zig");
+
+pub const TapHook = struct {
+    ctx: *const anyopaque,
+    encode: *const fn (*const anyopaque, mtl.ComputeEncoder, usize, mtl.Buffer, mtl.Buffer, u32) void,
+};
+
+pub const Model = struct {
+    gpa: std.mem.Allocator,
+    device: mtl.Device,
+    queue: mtl.Queue,
+    c: cfg.Config,
+    K: kn.Kernels,
+    vocab: wt.VocabWeights,
+    layers: []wt.LayerWeights,
+    kv: gpu.KvCache,
+    scratch: gpu.Scratch,
+    pair: ?*pr.Pair,
+    world: u32,
+    rank: u32,
+    bytes: u64 = 0,
+
+    pub fn load(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        device: mtl.Device,
+        dir: []const u8,
+        pair: ?*pr.Pair,
+        context: u32,
+        slots: u32,
+    ) !Model {
+        const c = try cfg.Config.load(gpa, io, dir);
+        const world: u32 = if (pair != null) 2 else 1;
+        const rank: u32 = if (pair) |p| p.rank else 0;
+        const queue = try device.queue();
+        errdefer queue.deinit();
+        var K = try kn.Kernels.load(device);
+        errdefer K.deinit();
+        var ck = try sr.ShardReader.open(gpa, io, dir);
+        defer ck.deinit();
+
+        var vocab = try wt.loadVocab(gpa, device, &ck, &c, world, rank);
+        errdefer vocab.deinit();
+
+        const layers = try gpa.alloc(wt.LayerWeights, c.num_hidden_layers);
+        var loaded: usize = 0;
+        errdefer {
+            for (layers[0..loaded]) |*l| l.deinit();
+            gpa.free(layers);
+        }
+        var total_bytes: u64 = vocab.bytes();
+        for (0..c.num_hidden_layers) |li| {
+            layers[li] = try wt.loadLayer(gpa, device, &ck, &c, li, world, rank);
+            loaded += 1;
+            total_bytes += layers[li].bytes();
+        }
+
+        var kv = try gpu.KvCache.init(device, &c, world, rank, slots, context);
+        errdefer kv.deinit();
+        total_bytes += kv.bytes();
+
+        var scratch = try gpu.Scratch.init(device, &c, world, rank, gpu.prompt_rows);
+        errdefer scratch.deinit();
+
+        return .{
+            .gpa = gpa,
+            .device = device,
+            .queue = queue,
+            .c = c,
+            .K = K,
+            .vocab = vocab,
+            .layers = layers,
+            .kv = kv,
+            .scratch = scratch,
+            .pair = pair,
+            .world = world,
+            .rank = rank,
+            .bytes = total_bytes,
+        };
+    }
+
+    pub fn deinit(m: *Model) void {
+        m.scratch.deinit();
+        m.kv.deinit();
+        for (m.layers) |*l| l.deinit();
+        m.gpa.free(m.layers);
+        m.vocab.deinit();
+        m.K.deinit();
+        m.queue.deinit();
+    }
+
+    /// Execute one forward step over `rows` tokens; writes greedy next token IDs into `picks_out` if `want_logits`.
+    pub fn forward(
+        m: *Model,
+        tokens: []const u32,
+        positions: []const u32,
+        seq_lens: []const u32,
+        slots: []const u32,
+        want_logits: bool,
+        all_row_logits: bool,
+        taps: ?TapHook,
+        picks_out: ?[]u32,
+    ) !void {
+        const rows: u32 = @intCast(tokens.len);
+        if (rows == 0 or rows > m.scratch.max_r) return error.InvalidRowCount;
+        @memcpy(m.scratch.tokens.slice(u32, rows), tokens);
+        @memcpy(m.scratch.positions.slice(u32, rows), positions);
+        @memcpy(m.scratch.seq_lens.slice(u32, rows), seq_lens);
+        @memcpy(m.scratch.slots.slice(u32, rows), slots);
+        ref.ropeTable(m.scratch.cos_sin.slice([2]f32, @as(usize, rows) * (m.c.head_dim / 2)), positions, m.c.head_dim, m.c.rope_theta);
+
+        const pool = mtl.objc.Pool.push();
+        defer pool.pop();
+        const cb = m.queue.commandBuffer();
+        var enc = cb.compute(.serial);
+
+        // 1. Embedding -> FP32 residual + L0 pre-attention RMSNorm
+        enc.setPipeline(m.K.embed_norm);
+        enc.setBuffer(m.scratch.tokens, 0, 0);
+        enc.setBuffer(m.vocab.embed, 0, 1);
+        enc.setBuffer(m.layers[0].norms_buf, m.layers[0].attn_norm_off, 2);
+        enc.setBuffer(m.scratch.res_f32, 0, 3);
+        enc.setBuffer(m.scratch.normed_bf16, 0, 4);
+        enc.setValue(kn.EmbedArgs{
+            .rows = rows,
+            .hidden = m.c.hidden_size,
+            .embed_f32 = @intFromBool(m.vocab.embed_f32),
+            .eps = m.c.rms_norm_eps,
+        }, 5);
+        enc.dispatchGroups(.{ .width = 1, .height = rows }, .{ .width = 256 });
+        enc.barrier();
+
+        // 2. All 64 layers (plus optional DSpark residual taps after layers [1, 16, 31, 46, 61])
+        for (0..m.layers.len) |li| {
+            const has_next = (li + 1 < m.layers.len) or want_logits;
+            const next_buf = if (li + 1 < m.layers.len) m.layers[li + 1].norms_buf else m.vocab.final_norm;
+            const next_off = if (li + 1 < m.layers.len) m.layers[li + 1].attn_norm_off else 0;
+            try ly.encode(cb, &enc, &m.K, &m.c, &m.layers[li], next_buf, next_off, has_next, &m.kv, &m.scratch, m.pair, m.world, m.rank, rows);
+            if (taps) |th| {
+                th.encode(th.ctx, enc, li, m.scratch.res_f32, m.scratch.taps_bf16, rows);
+                enc.barrier();
+            }
+        }
+
+        // 3. Vocab-sharded LM head + argmax
+        const logit_rows: u32 = if (want_logits) (if (all_row_logits) rows else 1) else 0;
+        if (want_logits) {
+            const in_off: usize = if (all_row_logits) 0 else @as(usize, rows - 1) * m.c.hidden_size * 2;
+            const vlen = m.vocab.vocab_part.len();
+            m.K.bf16Linear(enc, m.scratch.normed_bf16, in_off, m.vocab.lm_head, 0, m.scratch.logits_f32, 0, logit_rows, m.c.hidden_size, vlen, true);
+            enc.barrier();
+            if (m.pair) |p| {
+                const dst = p.part();
+                enc.setPipeline(m.K.pair_argmax);
+                enc.setBuffer(m.scratch.logits_f32, 0, 0);
+                enc.setValue([4]u32{ vlen, m.vocab.vocab_part.lo, vlen, 0 }, 1);
+                enc.setBuffer(dst.buf, dst.off, 2);
+                enc.dispatchGroups(.{ .width = logit_rows }, .{ .width = 1024 });
+                enc.end();
+                const ex = p.beginEventExchange(cb, @as(usize, logit_rows) * 8);
+                enc = cb.compute(.serial);
+                enc.setPipeline(m.K.pair_pick);
+                enc.setBuffer(ex.wbuf, ex.send_off, 0);
+                enc.setBuffer(ex.wbuf, ex.recv_off, 1);
+                enc.setValue(logit_rows, 2);
+                enc.setBuffer(m.scratch.picks_u32, 0, 3);
+                enc.dispatchThreads(.{ .width = logit_rows }, .{ .width = 32 });
+            } else {
+                enc.setPipeline(m.K.argmax_single);
+                enc.setBuffer(m.scratch.logits_f32, 0, 0);
+                enc.setValue([2]u32{ logit_rows, vlen }, 1);
+                enc.setBuffer(m.scratch.picks_u32, 0, 2);
+                enc.dispatchGroups(.{ .width = logit_rows }, .{ .width = 1024 });
+            }
+        }
+
+        enc.end();
+        cb.commit();
+        cb.wait();
+        if (cb.failure()) |msg| {
+            std.log.err("ergo rank {d}: GPU failure: {s}", .{ m.rank, msg });
+            return error.GpuFailure;
+        }
+        if (m.pair) |p| if (p.gaveUp() != 0 or p.failed.load(.acquire)) return error.PairLinkFailed;
+        if (want_logits) if (picks_out) |dst| {
+            @memcpy(dst[0..logit_rows], m.scratch.picks_u32.slice(u32, logit_rows));
+        };
+    }
+};

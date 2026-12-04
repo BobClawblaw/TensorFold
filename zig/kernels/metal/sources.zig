@@ -98,6 +98,10 @@ pub const glm_dsa_mla = @embedFile("glm_dsa/mla.metal");
 pub const glm_dsa_index = @embedFile("glm_dsa/index.metal");
 pub const glm_dsa_glue = @embedFile("glm_dsa/glue.metal");
 pub const glm_dsa_moe_jobs = @embedFile("glm_dsa/moe_jobs.metal");
+/// Amazon-FMR/Ergo: spherical residual, RoPE/NoPE GQA, BF16 linear, router, EP=2 MXFP4, per-expert RMSNorm combine.
+pub const ergo_core = @embedFile("ergo/core.metal");
+pub const ergo_moe = @embedFile("ergo/moe.metal");
+pub const ergo_dspark = @embedFile("ergo/dspark.metal");
 pub const core_grammar_mask = @embedFile("core/grammar_mask.metal");
 pub const counter_probe = @embedFile("core/counter_probe.metal");
 
