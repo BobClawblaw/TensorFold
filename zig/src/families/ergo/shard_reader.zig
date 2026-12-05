@@ -1,6 +1,7 @@
 //! Fast F_NOCACHE safetensors shard reader for Ergo EXL3/MXFP4/BF16 checkpoints.
 const std = @import("std");
 const builtin = @import("builtin");
+const file_cache = @import("../../core/checkpoint_file_cache.zig");
 const st = @import("../../core/exlr8.zig").safetensors;
 
 pub const TensorLoc = struct {
@@ -69,6 +70,8 @@ pub const ShardReader = struct {
             fds[si] = fd;
             opened += 1;
             if (comptime builtin.os.tag == .macos) _ = std.c.fcntl(fd, std.c.F.NOCACHE, @as(c_int, 1));
+            // Evict any pre-existing APFS file-cache pages (e.g. right after downloading/copying 679 GiB of shards).
+            file_cache.release(fd);
 
             var hlen_buf: [8]u8 = undefined;
             try preadAll(fd, &hlen_buf, 0);
@@ -112,7 +115,10 @@ pub const ShardReader = struct {
     }
 
     pub fn deinit(r: *ShardReader) void {
-        for (r.fds) |fd| _ = std.c.close(fd);
+        for (r.fds) |fd| {
+            file_cache.release(fd);
+            _ = std.c.close(fd);
+        }
         r.gpa.free(r.fds);
         var ki = r.map.keyIterator();
         while (ki.next()) |k| r.gpa.free(k.*);

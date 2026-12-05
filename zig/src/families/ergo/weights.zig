@@ -138,7 +138,7 @@ pub const LayerWeights = struct {
 };
 
 pub fn loadVocab(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.ShardReader, c: *const cfg.Config, world: u32, rank: u32) !VocabWeights {
-    const opts = mtl.ResourceOptions.shared;
+    const opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
     const emb_loc = ck.getOptional("tok_embeddings.weight") orelse try ck.get("model.embed_tokens.weight");
     const embed_f32 = emb_loc.dtype == .f32;
     const emb_buf = try device.buffer(align64(emb_loc.len), opts);
@@ -162,7 +162,7 @@ pub fn loadVocab(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.Shard
 }
 
 pub fn loadLayer(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.ShardReader, c: *const cfg.Config, li: usize, world: u32, rank: u32) !LayerWeights {
-    const opts = mtl.ResourceOptions.shared;
+    const opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
     const prefix: []const u8 = if (ck.getOptional("model.layers.0.attention_norm.weight") != null) "model." else "";
     const H: usize = c.hidden_size;
     const hd: usize = c.head_dim;
@@ -332,7 +332,7 @@ fn loadExl3Group(device: mtl.Device, ck: *const sr.ShardReader, prefix: []const 
         const sv = try ck.get(try std.fmt.bufPrint(&kbuf, "{s}layers.{d}.feed_forward.{s}.{d}.svh", .{ prefix, li, proj, e }));
         total_bytes = align64(total_bytes) + sv.len;
     }
-    const opts = mtl.ResourceOptions.shared;
+    const opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
     const buf = try device.buffer(align64(total_bytes), opts);
     errdefer buf.deinit();
     const desc_buf = try device.buffer(@as(usize, ep.len()) * @sizeOf(exl3.ExpertDescriptor), opts);

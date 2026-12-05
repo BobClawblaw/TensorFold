@@ -31,7 +31,7 @@ pub const KvCache = struct {
         const elem_bytes: usize = 2; // BF16
         const local_layer_stride = @as(usize, slots) * ring * kvh * c.head_dim * elem_bytes;
         const global_layer_stride = @as(usize, slots) * context * kvh * c.head_dim * elem_bytes;
-        const opts = mtl.ResourceOptions.shared;
+        const opts = mtl.ResourceOptions.private;
 
         const lk = try device.buffer(@max(@as(usize, 64), local_layer_stride * local_layers), opts);
         errdefer lk.deinit();

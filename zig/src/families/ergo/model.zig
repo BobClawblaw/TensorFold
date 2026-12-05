@@ -63,6 +63,11 @@ pub const Model = struct {
             layers[li] = try wt.loadLayer(gpa, device, &ck, &c, li, world, rank);
             loaded += 1;
             total_bytes += layers[li].bytes();
+            if ((li + 1) % 16 == 0 or li + 1 == c.num_hidden_layers) {
+                std.log.info("ergo rank {d}/{d}: loaded {d}/{d} layers ({d:.1} GiB)", .{
+                    rank, world, li + 1, c.num_hidden_layers, @as(f64, @floatFromInt(total_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                });
+            }
         }
 
         var kv = try gpu.KvCache.init(device, &c, world, rank, slots, context);
