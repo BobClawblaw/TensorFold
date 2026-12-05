@@ -11,16 +11,16 @@ const R = gpu.max_rows;
 
 const RING = 1024;
 const ergo_window_costs = [_]lanes.config.Cost{
-    .{ .width = 1, .ms = 93.0 },
-    .{ .width = 2, .ms = 110.0 },
-    .{ .width = 3, .ms = 126.0 },
-    .{ .width = 4, .ms = 142.0 },
-    .{ .width = 5, .ms = 160.0 },
-    .{ .width = 6, .ms = 178.0 },
-    .{ .width = 7, .ms = 197.0 },
-    .{ .width = 8, .ms = 216.0 },
+    .{ .width = 1, .ms = 68.0 },
+    .{ .width = 2, .ms = 80.0 },
+    .{ .width = 3, .ms = 92.0 },
+    .{ .width = 4, .ms = 104.0 },
+    .{ .width = 5, .ms = 116.0 },
+    .{ .width = 6, .ms = 128.0 },
+    .{ .width = 7, .ms = 140.0 },
+    .{ .width = 8, .ms = 152.0 },
 };
-const ergo_draft_prior = [_]f64{ 0.78, 0.68, 0.58, 0.50, 0.42, 0.35, 0.28 };
+const ergo_draft_prior = [_]f64{ 0.85, 0.78, 0.70, 0.62, 0.54, 0.46, 0.38 };
 
 pub const Backend = struct {
     gpa: std.mem.Allocator,

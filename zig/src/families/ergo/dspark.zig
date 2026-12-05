@@ -239,8 +239,8 @@ pub const Drafter = struct {
         if (start_pos > d.slot_end[slot]) d.slot_from[slot] = start_pos;
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
-        const cb = m.queue.commandBuffer();
-        const enc = cb.compute(.serial);
+        var cb = m.queue.commandBuffer();
+        var enc = cb.compute(.concurrent);
         const H = d.c.hidden_size;
         const kvh = d.c.kvHeads(d.world, d.rank).len();
         const kvw = kvh * d.c.head_dim;
@@ -284,7 +284,7 @@ pub const Drafter = struct {
         }
         enc.end();
         cb.commit();
-        cb.wait();
+        pr.Pair.spinWait(cb, 50);
         if (cb.failure()) |msg| {
             std.log.err("ergo dspark absorb failed: {s}", .{msg});
             return error.GpuFailure;
@@ -292,10 +292,10 @@ pub const Drafter = struct {
         d.slot_end[slot] = start_pos + rows;
     }
 
-    /// Propose `depth` (`<= block_size - 1`) speculative draft tokens following `pending` at `anchor_pos`.
+    /// Propose `depth` (`<= block_size`) speculative draft tokens following `pending` at `anchor_pos`.
     pub fn propose(d: *Drafter, m: *mdl.Model, slot: u32, pending: u32, anchor_pos: u32, depth: u32, out_drafts: []u32) !void {
         const blk = d.c.block_size;
-        const n_draft = @min(depth, blk - 1);
+        const n_draft = @min(depth, blk);
         if (n_draft == 0) return;
         const ids = d.ids_u32.slice(u32, blk);
         @memset(ids, d.c.mask_token_id);
@@ -305,7 +305,7 @@ pub const Drafter = struct {
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
         var cb = m.queue.commandBuffer();
-        var enc = cb.compute(.serial);
+        var enc = cb.compute(.concurrent);
         const H = d.c.hidden_size;
         const qh = d.c.qHeads(d.world, d.rank).len();
         const kvh = d.c.kvHeads(d.world, d.rank).len();
@@ -385,9 +385,9 @@ pub const Drafter = struct {
             enc.barrier();
         }
 
-        // 3. Target's shared vocab-sharded LM head on mask rows [1..1+n_draft) -> logits_f32
+        // 3. Shared vocab-sharded LM head on anchor+mask rows [0..n_draft) (sample_from_anchor=true) -> logits_f32
         const vlen = m.vocab.vocab_part.len();
-        m.K.bf16Linear(enc, d.x_bf16, @as(usize, H) * 2, m.vocab.lm_head, 0, d.logits_f32, 0, n_draft, H, vlen, true);
+        m.K.bf16Linear(enc, d.x_bf16, 0, m.vocab.lm_head, 0, d.logits_f32, 0, n_draft, H, vlen, true);
         enc.barrier();
 
         // 4. Exact full-vocab Markov chain argmax over n_draft steps (vocab-sharded across 2 Macs)
@@ -413,7 +413,7 @@ pub const Drafter = struct {
                 enc.setValue([4]u32{ markov_parts, @intCast(step), 0, 0 }, 4);
                 enc.dispatchGroups(.{ .width = 1 }, .{ .width = 32 });
                 enc.end();
-                const ex = try p.beginEventExchange(m.queue, &cb, 8);
+                const ex = try p.beginExchange(m.queue, &cb, 8);
                 enc = cb.compute(.serial);
                 enc.setPipeline(d.markov_pair_pick);
                 enc.setBuffer(ex.wbuf, ex.send_off, 0);
@@ -436,7 +436,7 @@ pub const Drafter = struct {
 
         enc.end();
         cb.commit();
-        cb.wait();
+        pr.Pair.spinWait(cb, 50);
         if (cb.failure()) |msg| {
             std.log.err("ergo dspark propose failed: {s}", .{msg});
             return error.GpuFailure;
@@ -450,8 +450,8 @@ pub const Drafter = struct {
         defer enc_ptr.* = enc;
         if (pair) |p| {
             enc.end();
-            const ex = try p.beginEventExchange(queue, cb, @as(usize, rows) * H * 4);
-            enc = cb.compute(.serial);
+            const ex = try p.beginExchange(queue, cb, @as(usize, rows) * H * 4);
+            enc = cb.compute(.concurrent);
             enc.setPipeline(d.add_rmsnorm);
             enc.setBuffer(ex.wbuf, ex.send_off, 0);
             enc.setBuffer(ex.wbuf, ex.recv_off, 1);

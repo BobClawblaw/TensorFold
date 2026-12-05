@@ -99,7 +99,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const budget: u64 = @min(@as(u64, @intFromFloat((o.prompt_cache_gib orelse 8) * (1 << 30))), limit -| used);
     if (e.rank() == 0 and budget > 0) {
         const B = ergo.backend.Backend;
-        const cache_rules: api.prompt_cache.Rules = .{ .lookahead = 0, .planned = true, .grid = ergo.gpu.prompt_rows, .min_prompt = 0, .tail = true };
+        const cache_rules: api.prompt_cache.Rules = .{ .lookahead = 0, .planned = true, .grid = 64, .min_prompt = 0, .tail = true };
         h.cache = api.prompt_cache.Store.init(gpa, .{ .ptr = &h.back, .vtable = &.{ .bytes = B.snapBytes, .save = B.snapSave, .restore = B.snapRestore, .drop = B.snapDrop } }, cache_rules, budget);
         h.host.cache = &h.cache.?;
         h.host.info_.prompt_cache = true;

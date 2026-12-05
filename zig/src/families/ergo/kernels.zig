@@ -69,6 +69,7 @@ pub const Kernels = struct {
     qk_norm_rope: mtl.Pipeline,
     flash_attn: mtl.Pipeline,
     bf16_linear: mtl.Pipeline,
+    bf16_linear_m8: ?mtl.Pipeline = null,
     bf16_gemm: mtl.Pipeline,
     residual_single: mtl.Pipeline,
     residual_pair: mtl.Pipeline,
@@ -82,7 +83,11 @@ pub const Kernels = struct {
     mxfp4_routed: mtl.Pipeline,
     combine: mtl.Pipeline,
     exl3_group: mtl.Pipeline,
+    exl3_up_relu2_down_rot: mtl.Pipeline,
     exl3_mul1_grouped: mtl.Pipeline,
+    exl3_fast10_m4: ?mtl.Pipeline = null,
+    exl3_fast10_m8: ?mtl.Pipeline = null,
+    exl3_fast10_prefill: ?mtl.Pipeline = null,
     exl3_pipes: exl3.Pipelines,
 
     pub fn load(device: mtl.Device) !Kernels {
@@ -101,6 +106,8 @@ pub const Kernels = struct {
         errdefer flash_attn.deinit();
         const bf16_linear = try mtl.Pipeline.init(device, core_lib, "ergo_bf16_linear", false);
         errdefer bf16_linear.deinit();
+        const bf16_linear_m8 = mtl.Pipeline.init(device, core_lib, "ergo_bf16_linear_m8", false) catch null;
+        errdefer if (bf16_linear_m8) |p| p.deinit();
         const bf16_gemm = try mtl.Pipeline.init(device, core_lib, "ergo_bf16_gemm", false);
         errdefer bf16_gemm.deinit();
         const residual_single = try mtl.Pipeline.init(device, core_lib, "ergo_residual_norm_single", false);
@@ -128,8 +135,16 @@ pub const Kernels = struct {
         errdefer combine.deinit();
         const exl3_group = try mtl.Pipeline.init(device, moe_lib, "ergo_exl3_group", false);
         errdefer exl3_group.deinit();
+        const exl3_up_relu2_down_rot = try mtl.Pipeline.init(device, moe_lib, "ergo_exl3_up_relu2_down_rot", false);
+        errdefer exl3_up_relu2_down_rot.deinit();
         const exl3_mul1_grouped = try mtl.Pipeline.init(device, moe_lib, "ergo_exl3_mul1_grouped", false);
         errdefer exl3_mul1_grouped.deinit();
+        const exl3_fast10_m4 = mtl.Pipeline.init(device, moe_lib, "ergo_exl3_fast10_m4", false) catch null;
+        errdefer if (exl3_fast10_m4) |p| p.deinit();
+        const exl3_fast10_m8 = mtl.Pipeline.init(device, moe_lib, "ergo_exl3_fast10_m8", false) catch null;
+        errdefer if (exl3_fast10_m8) |p| p.deinit();
+        const exl3_fast10_prefill = mtl.Pipeline.init(device, moe_lib, "ergo_exl3_fast10_prefill", false) catch null;
+        errdefer if (exl3_fast10_prefill) |p| p.deinit();
 
         var exl3_pipes = try exl3.Pipelines.load(device);
         errdefer exl3_pipes.deinit();
@@ -139,6 +154,7 @@ pub const Kernels = struct {
             .qk_norm_rope = qk_norm_rope,
             .flash_attn = flash_attn,
             .bf16_linear = bf16_linear,
+            .bf16_linear_m8 = bf16_linear_m8,
             .bf16_gemm = bf16_gemm,
             .residual_single = residual_single,
             .residual_pair = residual_pair,
@@ -152,7 +168,11 @@ pub const Kernels = struct {
             .mxfp4_routed = mxfp4_routed,
             .combine = combine,
             .exl3_group = exl3_group,
+            .exl3_up_relu2_down_rot = exl3_up_relu2_down_rot,
             .exl3_mul1_grouped = exl3_mul1_grouped,
+            .exl3_fast10_m4 = exl3_fast10_m4,
+            .exl3_fast10_m8 = exl3_fast10_m8,
+            .exl3_fast10_prefill = exl3_fast10_prefill,
             .exl3_pipes = exl3_pipes,
         };
     }
@@ -162,6 +182,7 @@ pub const Kernels = struct {
         k.qk_norm_rope.deinit();
         k.flash_attn.deinit();
         k.bf16_linear.deinit();
+        if (k.bf16_linear_m8) |p| p.deinit();
         k.bf16_gemm.deinit();
         k.residual_single.deinit();
         k.residual_pair.deinit();
@@ -175,7 +196,11 @@ pub const Kernels = struct {
         k.mxfp4_routed.deinit();
         k.combine.deinit();
         k.exl3_group.deinit();
+        k.exl3_up_relu2_down_rot.deinit();
         k.exl3_mul1_grouped.deinit();
+        if (k.exl3_fast10_m4) |p| p.deinit();
+        if (k.exl3_fast10_m8) |p| p.deinit();
+        if (k.exl3_fast10_prefill) |p| p.deinit();
         k.exl3_pipes.deinit();
     }
 
@@ -194,20 +219,27 @@ pub const Kernels = struct {
         out_f32: bool,
     ) void {
         const args: LinearArgs = .{ .rows = rows, .k = in_k, .n = out_n, .out_f32 = @intFromBool(out_f32) };
-        if (rows > 8) {
+        if (rows <= 8 and (in_k & 255) == 0 and k.bf16_linear_m8 != null) {
+            e.setPipeline(k.bf16_linear_m8.?);
+            e.setBuffer(x, x_off, 0);
+            e.setBuffer(w, w_off, 1);
+            e.setBuffer(y, y_off, 2);
+            e.setValue(args, 3);
+            e.dispatchGroups(.{ .width = (out_n + 31) / 32, .height = 1 }, .{ .width = 256 });
+        } else if (rows <= 4 and (in_k & 7) == 0) {
+            e.setPipeline(k.bf16_linear);
+            e.setBuffer(x, x_off, 0);
+            e.setBuffer(w, w_off, 1);
+            e.setBuffer(y, y_off, 2);
+            e.setValue(args, 3);
+            e.dispatchGroups(.{ .width = (out_n + 7) / 8, .height = 1 }, .{ .width = 128 });
+        } else {
             e.setPipeline(k.bf16_gemm);
             e.setBuffer(x, x_off, 0);
             e.setBuffer(w, w_off, 1);
             e.setBuffer(y, y_off, 2);
             e.setValue(args, 3);
             e.dispatchGroups(.{ .width = (out_n + 31) / 32, .height = (rows + 31) / 32 }, .{ .width = 128 });
-        } else {
-            e.setPipeline(k.bf16_linear);
-            e.setBuffer(x, x_off, 0);
-            e.setBuffer(w, w_off, 1);
-            e.setBuffer(y, y_off, 2);
-            e.setValue(args, 3);
-            e.dispatchGroups(.{ .width = (out_n + 3) / 4, .height = 1 }, .{ .width = 128 });
         }
     }
 

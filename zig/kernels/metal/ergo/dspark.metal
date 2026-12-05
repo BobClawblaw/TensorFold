@@ -289,14 +289,12 @@ kernel void ergo_dspark_markov_reduce(const device float* part_val [[buffer(0)]]
   }
 }
 
-// Merge 2-Mac Markov argmax pairs after MTLSharedEvent sync and store seq[step + 1].
+// Merge 2-Mac Markov argmax pairs after host RDMA exchange and store seq[step + 1].
 kernel void ergo_dspark_markov_pair_pick(const device uint* mine [[buffer(0)]], const device uint* peer [[buffer(1)]],
                                          device uint* seq [[buffer(2)]], constant uint& step [[buffer(3)]],
                                          uint tid [[thread_position_in_grid]]) {
   if (tid != 0) return;
-  float vm = as_type<float>(mine[0]);
-  uint am = mine[1];
-  float vp = as_type<float>(peer[0]);
-  uint ap = peer[1];
+  float vm = as_type<float>(mine[0]), vp = as_type<float>(peer[0]);
+  uint am = mine[1], ap = peer[1];
   seq[step + 1u] = (vp > vm || (vp == vm && ap < am)) ? ap : am;
 }

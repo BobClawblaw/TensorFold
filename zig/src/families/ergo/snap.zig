@@ -6,6 +6,7 @@ const Engine = @import("engine.zig").Engine;
 pub const Snap = struct {
     id: u32,
     at: u32,
+    dspark_from: u32 = 0,
     buf: mtl.Buffer,
 };
 
@@ -16,7 +17,13 @@ pub fn bytes(e: *const Engine, at: u32) u64 {
     const local_rows: u64 = @min(at, kv.ring_size);
     const local_b: u64 = @as(u64, e.m.c.localLayerCount()) * 2 * local_rows * row_b;
     const global_b: u64 = @as(u64, e.m.c.globalLayerCount()) * 2 * @as(u64, at) * row_b;
-    return @max(@as(u64, 64), local_b + global_b);
+    var dspark_b: u64 = 0;
+    if (e.dspark) |d| {
+        const d_row_b: u64 = @as(u64, d.c.kvHeads(d.world, d.rank).len()) * d.c.head_dim * 2;
+        const d_rows: u64 = @min(at, d.ring_size);
+        dspark_b = @as(u64, d.c.num_layers) * 2 * d_rows * d_row_b;
+    }
+    return @max(@as(u64, 64), local_b + global_b + dspark_b);
 }
 
 fn copy(e: *Engine, slot: u32, at: u32, buf: mtl.Buffer, out: bool) !void {
@@ -53,6 +60,21 @@ fn copy(e: *Engine, slot: u32, at: u32, buf: mtl.Buffer, out: bool) !void {
         }
         off += 2 * global_bytes;
     }
+    if (e.dspark) |d| {
+        const d_row_b: usize = @as(usize, d.c.kvHeads(d.world, d.rank).len()) * d.c.head_dim * 2;
+        const d_bytes: usize = @as(usize, @min(at, d.ring_size)) * d_row_b;
+        const slot_off = @as(usize, slot) * d.ring_size * d_row_b;
+        for (0..d.c.num_layers) |li| {
+            if (out) {
+                b.copy(d.k_rings[li], slot_off, buf, off, d_bytes);
+                b.copy(d.v_rings[li], slot_off, buf, off + d_bytes, d_bytes);
+            } else {
+                b.copy(buf, off, d.k_rings[li], slot_off, d_bytes);
+                b.copy(buf, off + d_bytes, d.v_rings[li], slot_off, d_bytes);
+            }
+            off += 2 * d_bytes;
+        }
+    }
 
     b.end();
     cb.commit();
@@ -68,7 +90,12 @@ pub fn save(e: *Engine, id: u32, slot: u32, at: u32) !*Snap {
         return error.SnapshotOutOfStep;
     const s = try e.gpa.create(Snap);
     errdefer e.gpa.destroy(s);
-    s.* = .{ .id = id, .at = at, .buf = try e.device.buffer(bytes(e, at), mtl.ResourceOptions.private) };
+    s.* = .{
+        .id = id,
+        .at = at,
+        .dspark_from = if (e.dspark) |d| d.slot_from[slot] else 0,
+        .buf = try e.device.buffer(bytes(e, at), mtl.ResourceOptions.private),
+    };
     errdefer s.buf.deinit();
     try copy(e, slot, at, s.buf, true);
     try e.snaps.put(e.gpa, id, s);
@@ -82,7 +109,10 @@ pub fn restore(e: *Engine, slot: u32, id: u32) !void {
         return error.SnapshotOutOfStep;
     try copy(e, slot, s.at, s.buf, false);
     e.slots[slot].len = s.at;
-    if (e.dspark) |d| d.resetSlot(slot, s.at);
+    if (e.dspark) |d| {
+        d.slot_from[slot] = s.dspark_from;
+        d.slot_end[slot] = s.at;
+    }
 }
 
 pub fn drop(e: *Engine, id: u32) void {

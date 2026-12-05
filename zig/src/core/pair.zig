@@ -95,8 +95,6 @@ pub const Pair = struct {
     rd: fabric.rdma.Rdma,
     win: []u8,
     wbuf: mtl.Buffer,
-    post_ev: ?mtl.SharedEvent = null,
-    land_ev: ?mtl.SharedEvent = null,
     add_rms: mtl.Pipeline,
     argmax_pipe: mtl.Pipeline,
     pick_pipe: mtl.Pipeline,
@@ -126,10 +124,6 @@ pub const Pair = struct {
         const win = rd.window();
         const lib_m = try mtl.Library.fromSource(device, sources.core_pair, mtl.CompileOptions.mlx());
         defer lib_m.deinit();
-        const post_ev = try device.sharedEvent();
-        errdefer post_ev.deinit();
-        const land_ev = try device.sharedEvent();
-        errdefer land_ev.deinit();
         const p = try gpa.create(Pair);
         p.* = .{
             .benchmark_allocator = gpa,
@@ -141,8 +135,6 @@ pub const Pair = struct {
             .rd = rd,
             .win = win,
             .wbuf = try device.bufferNoCopy(win.ptr, win.len, mtl.ResourceOptions.shared),
-            .post_ev = post_ev,
-            .land_ev = land_ev,
             .add_rms = try mtl.Pipeline.init(device, lib_m, "pair_add_rms", false),
             .argmax_pipe = try mtl.Pipeline.init(device, lib_m, "pair_argmax", false),
             .pick_pipe = try mtl.Pipeline.init(device, lib_m, "pair_pick", false),
@@ -161,8 +153,6 @@ pub const Pair = struct {
         p.rd.flush() catch {};
         p.stop.store(true, .release);
         if (p.thread) |t| t.join();
-        if (p.post_ev) |ev| ev.deinit();
-        if (p.land_ev) |ev| ev.deinit();
         p.ep.deinit();
         if (p.benchmark_allocator) |a| if (p.benchmark_group) |b| a.free(b);
     }
@@ -184,7 +174,7 @@ pub const Pair = struct {
         return .{ .buf = p.wbuf, .off = p.l.send(p.x + 1) };
     }
 
-    /// Buffer offsets for a custom GPU-fused RDMA exchange (such as Ergo's spherical residual).
+    /// Buffer offsets for a host-synchronized RDMA exchange (such as Ergo's spherical residual).
     pub const Exchange = struct {
         x: u64,
         wbuf: mtl.Buffer,
@@ -193,32 +183,55 @@ pub const Pair = struct {
         rank: u32,
     };
 
-    /// Commit producer CB, wait for completion, exchange over RDMA, and gate a fresh consumer CB via SharedEvent.
-    pub fn beginEventExchange(p: *Pair, q: mtl.Queue, cb: *mtl.CommandBuffer, bytes: usize) !Exchange {
-        raise();
-        cb.commit();
+    /// Spin-wait a short Metal CB up to `spin_ms` (zero nanosleep overshoot) before falling back to `cb.wait()`.
+    pub fn spinWait(cb: mtl.CommandBuffer, spin_ms: u64) void {
+        const t0 = platform.c.mach_absolute_time();
+        const limit = spin_ms * ticks_per_ms;
         var spins: usize = 0;
-        while (spins < 8192) : (spins += 1) {
+        while (true) {
             const st = cb.status();
-            if (st == .completed or st == .@"error") break;
+            if (st == .completed or st == .@"error") return;
+            spins += 1;
+            if ((spins & 255) == 0 and platform.c.mach_absolute_time() -% t0 >= limit) break;
             std.atomic.spinLoopHint();
         }
         cb.wait();
+    }
+
+    /// Commit producer CB, spin-wait completion & RDMA flag (no nanosleep overshoot), and open fresh consumer CB.
+    pub fn beginExchange(p: *Pair, q: mtl.Queue, cb: *mtl.CommandBuffer, bytes: usize) !Exchange {
+        raise();
+        cb.commit();
+        spinWait(cb.*, 50);
         if (cb.failure()) |msg| {
             std.log.err("pair rank {d}: GPU failure before exchange {d}: {s}", .{ p.rank, p.x + 1, msg });
             return error.GpuFailure;
         }
         p.x += 1;
         const x = p.x;
-        p.ep.writeSignalFrom(p.peer, p.l.send(x), p.l.recv(x), bytes, p.l.flags() + FLAG, x) catch |err| {
+        const flag_off = p.l.flags() + FLAG;
+        p.ep.writeSignalFrom(p.peer, p.l.send(x), p.l.recv(x), bytes, flag_off, x) catch |err| {
             std.log.err("pair rank {d}: exchange {d} failed: {s}", .{ p.rank, x, @errorName(err) });
             failure.note(p, err);
             return err;
         };
-        try p.reach(p.l.flags() + FLAG, x, .deadline);
-        if (p.land_ev) |ev| ev.set(x);
+        const flag_ptr = p.word64(flag_off);
+        const t0 = platform.c.mach_absolute_time();
+        const limit = 50 * ticks_per_ms;
+        var spins: usize = 0;
+        while (@atomicLoad(u64, flag_ptr, .acquire) < x) {
+            spins += 1;
+            if ((spins & 255) == 0) {
+                try failure.checkFailed(p);
+                if (p.stop.load(.acquire)) return error.PairStopped;
+                if (platform.c.mach_absolute_time() -% t0 >= limit) {
+                    try p.reach(flag_off, x, .deadline);
+                    break;
+                }
+            }
+            std.atomic.spinLoopHint();
+        }
         cb.* = q.commandBuffer();
-        if (p.land_ev) |ev| cb.waitFor(ev, x);
         return .{
             .x = x,
             .wbuf = p.wbuf,
@@ -353,16 +366,7 @@ pub const Pair = struct {
         var idle: usize = 0;
         var beat_at: u64 = 0;
         var probe_at: u64 = 0;
-        var landed: u64 = 0;
         while (!p.stop.load(.acquire)) {
-            if (p.queued.load(.acquire) != 0) {
-                const cur_flag = @atomicLoad(u64, p.word64(p.l.flags() + FLAG), .acquire);
-                if (cur_flag > landed) {
-                    landed = cur_flag;
-                    if (p.land_ev) |ev| ev.set(landed);
-                    idle = 0;
-                }
-            }
             const next_x: u32 = @truncate(next_x64);
             const now = platform.c.mach_absolute_time();
             if (now -% probe_at >= 24_000) {
@@ -379,8 +383,7 @@ pub const Pair = struct {
                 };
             }
             const posted = @atomicLoad(u32, p.word32(p.l.sync()), .acquire);
-            const ev_posted = if (p.post_ev) |ev| ev.value() >= next_x64 else false;
-            if ((!reached(posted, next_x) and !ev_posted) or !reached(p.queued.load(.acquire), next_x)) {
+            if (!reached(posted, next_x) or !reached(p.queued.load(.acquire), next_x)) {
                 idle += 1;
                 if (idle > 1_000_000) {
                     const ts: platform.c.timespec = .{ .sec = 0, .nsec = 20_000 };
@@ -393,10 +396,7 @@ pub const Pair = struct {
                 std.log.err("pair rank {d}: exchange {d} failed: {s}", .{ p.rank, next_x64, @errorName(err) });
                 failure.note(p, err);
             };
-            if (p.failed.load(.acquire)) {
-                @atomicStore(u64, p.word64(p.l.flags() + FLAG), next_x64, .release);
-                if (p.land_ev) |ev| ev.set(next_x64);
-            }
+            if (p.failed.load(.acquire)) @atomicStore(u64, p.word64(p.l.flags() + FLAG), next_x64, .release);
             next_x64 += 1;
         }
     }
