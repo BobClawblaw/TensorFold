@@ -94,6 +94,7 @@ class QuantizedTensor:
     trellis_bytes: bytes
     suh_bytes: bytes
     svh_bytes: bytes
+    weight_q: Any = None
 
     @property
     def bits(self) -> float:
@@ -111,6 +112,30 @@ class QuantizedTensor:
         if info is None:
             return None
         return info[0], struct.pack("<I", info[1])
+
+    def dequantize(
+        self,
+        transpose_nk: bool = False,
+        crop: bool = True,
+        lib_path: Optional[Union[str, Path]] = None,
+    ) -> Any:
+        """Pure-CPU exact EXL3 dequantization into FP32 [K, N] (or [N, K] if transpose_nk)."""
+        w_q = dequantize_exl3(
+            self.trellis_bytes,
+            self.suh_bytes,
+            self.svh_bytes,
+            k_pad=self.k,
+            n_pad=self.n,
+            bits=self.bits,
+            codebook=self.codebook,
+            transpose_nk=transpose_nk,
+            lib_path=lib_path,
+        )
+        if crop and _np is not None:
+            if transpose_nk:
+                return _np.ascontiguousarray(w_q[: self.stats.n_orig, : self.stats.k_orig])
+            return _np.ascontiguousarray(w_q[: self.stats.k_orig, : self.stats.n_orig])
+        return w_q
 
 
 def bits_to_halves(bits: float, codebook: str) -> int:
@@ -266,9 +291,107 @@ def _configure_library(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.tf_exl3_quantize_layer.restype = ctypes.c_int32
     lib.tf_exl3_free_result.argtypes = [ctypes.POINTER(TfExl3Result)]
     lib.tf_exl3_free_result.restype = None
+    if hasattr(lib, "tf_exl3_dequantize_f32"):
+        lib.tf_exl3_dequantize_f32.argtypes = [
+            ctypes.POINTER(ctypes.c_int16),
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_uint16),
+            ctypes.POINTER(ctypes.c_uint16),
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_uint16,
+            ctypes.c_uint8,
+            ctypes.c_uint8,
+            ctypes.POINTER(ctypes.c_float),
+        ]
+        lib.tf_exl3_dequantize_f32.restype = ctypes.c_int32
     lib.tf_exl3_last_error.argtypes = [ctypes.c_void_p]
     lib.tf_exl3_last_error.restype = ctypes.c_char_p
     return lib
+
+
+_LIB_CACHE: Dict[Path, ctypes.CDLL] = {}
+
+
+def _load_shared_lib(lib_path: Optional[Union[str, Path]] = None) -> ctypes.CDLL:
+    resolved = find_library(lib_path).resolve()
+    lib = _LIB_CACHE.get(resolved)
+    if lib is None:
+        lib = _configure_library(ctypes.CDLL(str(resolved)))
+        _LIB_CACHE[resolved] = lib
+    return lib
+
+
+def _to_raw_bytes(obj: Any, dtype_np: Any, raw_f16: bool = False) -> bytes:
+    if isinstance(obj, (bytes, bytearray, memoryview)):
+        return bytes(obj)
+    if isinstance(obj, array.array):
+        return obj.tobytes()
+    mod = type(obj).__module__
+    if mod.startswith("torch"):
+        t = obj.detach().to(device="cpu").contiguous()
+        arr = t.numpy()
+        if raw_f16:
+            if arr.dtype == _np.uint16:
+                return arr.tobytes()
+            return _np.ascontiguousarray(arr, dtype=_np.float16).tobytes()
+        return _np.ascontiguousarray(arr, dtype=dtype_np).tobytes()
+    if _np is not None:
+        arr = _np.asarray(obj)
+        if raw_f16:
+            if arr.dtype == _np.uint16:
+                return _np.ascontiguousarray(arr).tobytes()
+            return _np.ascontiguousarray(arr, dtype=_np.float16).tobytes()
+        return _np.ascontiguousarray(arr, dtype=dtype_np).tobytes()
+    raise TypeError(f"Unsupported EXL3 buffer type: {type(obj).__name__}")
+
+
+def dequantize_exl3(
+    trellis: Any,
+    suh: Any,
+    svh: Any,
+    k_pad: int,
+    n_pad: int,
+    bits: float,
+    codebook: str = "mul1",
+    transpose_nk: bool = False,
+    lib_path: Optional[Union[str, Path]] = None,
+) -> Any:
+    """Pure-CPU EXL3 dequantization via libtf_exl3_quant (does not initialize Metal)."""
+    cb = codebook.lower()
+    halves = bits_to_halves(bits, cb)
+    lib = _load_shared_lib(lib_path)
+    if not hasattr(lib, "tf_exl3_dequantize_f32"):
+        raise RuntimeError("Loaded libtf_exl3_quant lacks tf_exl3_dequantize_f32; rebuild with `zig build exl3-quant-lib`")
+    t_bytes = _to_raw_bytes(trellis, _np.int16 if _np is not None else None)
+    u_bytes = _to_raw_bytes(suh, _np.float16 if _np is not None else None, raw_f16=True)
+    v_bytes = _to_raw_bytes(svh, _np.float16 if _np is not None else None, raw_f16=True)
+    t_len = len(t_bytes) // 2
+    elems = int(k_pad) * int(n_pad)
+    if _np is not None:
+        out_arr: Any = _np.empty((n_pad, k_pad) if transpose_nk else (k_pad, n_pad), dtype=_np.float32)
+        out_ptr = out_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+    else:
+        out_arr = array.array("f", [0.0]) * elems
+        addr, _ = out_arr.buffer_info()
+        out_ptr = ctypes.cast(addr, ctypes.POINTER(ctypes.c_float))
+    rc = lib.tf_exl3_dequantize_f32(
+        ctypes.cast(ctypes.c_char_p(t_bytes), ctypes.POINTER(ctypes.c_int16)),
+        ctypes.c_uint64(t_len),
+        ctypes.cast(ctypes.c_char_p(u_bytes), ctypes.POINTER(ctypes.c_uint16)),
+        ctypes.cast(ctypes.c_char_p(v_bytes), ctypes.POINTER(ctypes.c_uint16)),
+        ctypes.c_uint64(k_pad),
+        ctypes.c_uint64(n_pad),
+        ctypes.c_uint16(halves),
+        ctypes.c_uint8(CODEBOOKS[cb]),
+        ctypes.c_uint8(1 if transpose_nk else 0),
+        out_ptr,
+    )
+    if rc != 0:
+        raw = lib.tf_exl3_last_error(ctypes.c_void_p(0))
+        msg = raw.decode("utf-8", errors="replace") if raw else "unknown error"
+        raise RuntimeError(f"tf_exl3_dequantize_f32 failed (code {rc}): {msg}")
+    return out_arr
 
 
 class Exl3MetalQuantizer:
@@ -321,6 +444,7 @@ class Exl3MetalQuantizer:
         workspace_mib: int = 0,
         shape: Optional[Tuple[int, int]] = None,
         fast_sram: bool = False,
+        return_weight_q: bool = False,
     ) -> QuantizedTensor:
         """Quantize a single linear weight matrix on Metal and return owned EXL3 buffers."""
         if not self._ctx:
@@ -399,7 +523,7 @@ class Exl3MetalQuantizer:
             suh_obj.frombytes(suh_bytes)
             svh_obj = array.array("H")
             svh_obj.frombytes(svh_bytes)
-        return QuantizedTensor(
+        qt = QuantizedTensor(
             trellis=trellis_obj,
             suh=suh_obj,
             svh=svh_obj,
@@ -412,3 +536,6 @@ class Exl3MetalQuantizer:
             suh_bytes=suh_bytes,
             svh_bytes=svh_bytes,
         )
+        if return_weight_q:
+            qt.weight_q = qt.dequantize(transpose_nk=transpose_nk, crop=True, lib_path=self.lib_path)
+        return qt

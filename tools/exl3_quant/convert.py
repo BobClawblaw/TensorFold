@@ -467,7 +467,8 @@ def convert_model(
     t0 = time.monotonic()
 
     def _quant_and_emit(
-        quantizer: Exl3MetalQuantizer, prefix: str, bits: float, shape_nk: Tuple[int, int], w_loader: Any
+        quantizer: Exl3MetalQuantizer, prefix: str, bits: float, shape_2d: Tuple[int, int], w_loader: Any,
+        transpose_nk: bool = True,
     ) -> None:
         halves = int(round(bits * 2.0))
         qt = _load_resume_entry(resume_dir, prefix, halves, codebook.lower()) if resume else None
@@ -475,8 +476,8 @@ def convert_model(
             loaded = cache.load(prefix) if cache is not None else None
             qt = quantizer.quantize_layer(
                 w_loader(), hessian=(loaded[0] if loaded is not None else None), bits=bits,
-                codebook=codebook, transpose_nk=True, out_scales=out_scales, refit_svh=refit_svh,
-                damp=damp, seed=seed, shape=shape_nk, fast_sram=fast_sram,
+                codebook=codebook, transpose_nk=transpose_nk, out_scales=out_scales, refit_svh=refit_svh,
+                damp=damp, seed=seed, shape=shape_2d, fast_sram=fast_sram,
             )
             if resume:
                 _save_resume_entry(resume_dir, prefix, qt)
@@ -499,9 +500,11 @@ def convert_model(
             if name in stacked_specs:
                 for idx, spec in enumerate(stacked_specs[name]):
                     count = spec.n * spec.k
+                    shp = (spec.n, spec.k) if spec.transpose_nk else (spec.k, spec.n)
                     _quant_and_emit(
-                        quantizer, spec.prefix, plan[spec.name], (spec.n, spec.k),
+                        quantizer, spec.prefix, plan[spec.name], shp,
                         lambda n=name, off=idx * count, cnt=count: reader.read_slice_f32_bytes(n, off, cnt),
+                        transpose_nk=spec.transpose_nk,
                     )
                 continue
             if name not in plan:

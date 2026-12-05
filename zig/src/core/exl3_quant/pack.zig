@@ -2,6 +2,7 @@
 const std = @import("std");
 const format = @import("exl3_format");
 const params = @import("params.zig");
+const scales = @import("scales.zig");
 
 const Width = params.Width;
 const Codebook = params.Codebook;
@@ -168,6 +169,115 @@ pub fn quantizeTileScalar(
     }
     std.debug.assert(state == anchor);
     packTileBits(w, &emitted, out_words);
+}
+
+/// Decodes EXL3 trellis + fp16 suh/svh scales into dense [k_pad, n_pad] FP32 weights in-place (pure CPU, zero alloc).
+pub fn dequantizeLayerF32(
+    w: Width,
+    codebook: Codebook,
+    trellis: []const i16,
+    suh: []const f16,
+    svh: []const f16,
+    k_pad: usize,
+    n_pad: usize,
+    out_w_kn: []f32,
+) !void {
+    if (k_pad == 0 or n_pad == 0 or k_pad % params.hadamard_dim != 0 or n_pad % params.hadamard_dim != 0) {
+        return error.InvalidShape;
+    }
+    const tiles_k = k_pad / 16;
+    const tiles_n = n_pad / 16;
+    const tile_words = w.tileWords();
+    const expected_trellis = try std.math.mul(usize, try std.math.mul(usize, tiles_k, tiles_n), tile_words);
+    const expected_elems = try std.math.mul(usize, k_pad, n_pad);
+    if (trellis.len != expected_trellis or suh.len != k_pad or svh.len != n_pad or out_w_kn.len != expected_elems) {
+        return error.InvalidShape;
+    }
+
+    var cb_table: [params.num_states]f32 = undefined;
+    params.buildCodebookTable(codebook, &cb_table);
+    var ends: [256]u32 = undefined;
+    format.streamEnds(w, &ends);
+    var place: [256]format.Placement = undefined;
+    format.tilePlacement(&place);
+
+    const n_u32: u32 = @intCast(tile_words / 2);
+    const ring: u32 = @intCast(256 * @as(usize, w.halves) / 2);
+    var wi_map: [256]u8 = undefined;
+    var nx_map: [256]u8 = undefined;
+    var sh_map: [256]u6 = undefined;
+    for (0..256) |p| {
+        const start = (ends[p] + ring - 16) % ring;
+        const wi = start >> 5;
+        const bo = start & 31;
+        wi_map[p] = @intCast(wi);
+        nx_map[p] = @intCast(if (wi + 1 == n_u32) 0 else wi + 1);
+        sh_map[p] = @intCast(48 - bo);
+    }
+
+    var words32: [64]u32 = undefined;
+    for (0..tiles_k) |tk| {
+        const row_base = tk * 16;
+        for (0..tiles_n) |tn| {
+            const col_base = tn * 16;
+            const tile = trellis[(tk * tiles_n + tn) * tile_words ..][0..tile_words];
+            for (0..n_u32) |i| {
+                const lo: u16 = @bitCast(tile[2 * i]);
+                const hi: u16 = @bitCast(tile[2 * i + 1]);
+                words32[i] = @as(u32, lo) | (@as(u32, hi) << 16);
+            }
+            for (0..256) |p| {
+                const wide = (@as(u64, words32[wi_map[p]]) << 32) | @as(u64, words32[nx_map[p]]);
+                const state: u16 = @truncate(wide >> sh_map[p]);
+                out_w_kn[(row_base + place[p].row) * n_pad + col_base + place[p].col] = cb_table[state];
+            }
+        }
+    }
+
+    scales.fwht2dCols(out_w_kn, k_pad, n_pad);
+    scales.fwht2dRows(out_w_kn, k_pad, n_pad);
+    for (0..k_pad) |r| {
+        const su: f32 = @floatCast(suh[r]);
+        const row = out_w_kn[r * n_pad ..][0..n_pad];
+        for (0..n_pad) |c| {
+            row[c] *= su * @as(f32, @floatCast(svh[c]));
+        }
+    }
+}
+
+test "dequantizeLayerF32 matches exl3_format.dequantize FP64 reference" {
+    const gpa = std.testing.allocator;
+    const k: usize = 128;
+    const n: usize = 128;
+    const w: Width = .{ .halves = 10 }; // 5.0 bpw mul1 (Ergo format)
+    const tiles_k = k / 16;
+    const tiles_n = n / 16;
+    const trellis = try gpa.alloc(i16, tiles_k * tiles_n * w.tileWords());
+    defer gpa.free(trellis);
+    var prng = std.Random.DefaultPrng.init(0xE313_50B0);
+    const rng = prng.random();
+    for (trellis) |*t| t.* = rng.int(i16);
+
+    const suh = try gpa.alloc(f16, k);
+    defer gpa.free(suh);
+    const svh = try gpa.alloc(f16, n);
+    defer gpa.free(svh);
+    for (suh) |*v| v.* = @floatCast(if (rng.boolean()) @as(f32, 1.0) else -1.0);
+    for (svh) |*v| v.* = @floatCast((if (rng.boolean()) @as(f32, 1.0) else -1.0) * (0.01 + rng.float(f32) * 0.05));
+
+    const got = try gpa.alloc(f32, k * n);
+    defer gpa.free(got);
+    try dequantizeLayerF32(w, .mul1, trellis, suh, svh, k, n, got);
+
+    const ref = try gpa.alloc(f64, k * n);
+    defer gpa.free(ref);
+    const scratch = try gpa.alloc(f64, 2 * k * n);
+    defer gpa.free(scratch);
+    format.dequantize(w, .mul1, trellis, tiles_k, tiles_n, suh, svh, ref, scratch);
+
+    var max_abs: f64 = 0.0;
+    for (got, ref) |g, r| max_abs = @max(max_abs, @abs(@as(f64, g) - r));
+    try std.testing.expect(max_abs < 1.0e-5);
 }
 
 test "scalar Viterbi + packer round-trips bit-exact against exl3_format for all 27 combos" {

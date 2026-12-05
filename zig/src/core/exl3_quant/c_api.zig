@@ -1,6 +1,7 @@
 //! C-ABI shared library entry points for the Metal EXL3 quantizer (`libtf_exl3_quant.dylib`).
 const std = @import("std");
 const params = @import("params.zig");
+const pack = @import("pack.zig");
 const metal_engine = @import("metal_engine.zig");
 
 const gpa = std.heap.c_allocator;
@@ -263,6 +264,86 @@ pub export fn tf_exl3_free_result(result_opt: ?*TfExl3Result) callconv(.c) void 
         res.svh = null;
     }
     res.trellis_len = 0;
+}
+
+/// Pure-CPU EXL3 dequantization into [k_pad, n_pad] (or [n_pad, k_pad] if transpose_nk != 0) FP32 weights.
+pub export fn tf_exl3_dequantize_f32(
+    trellis_opt: ?[*]const i16,
+    trellis_len_u64: u64,
+    suh_opt: ?[*]const u16,
+    svh_opt: ?[*]const u16,
+    k_pad_u64: u64,
+    n_pad_u64: u64,
+    halves: u16,
+    codebook_id: u8,
+    transpose_nk: u8,
+    out_w_opt: ?[*]f32,
+) callconv(.c) i32 {
+    global_err_buf[0] = 0;
+    const trellis_ptr = trellis_opt orelse {
+        setGlobalError("trellis_ptr is null", .{});
+        return -1;
+    };
+    const suh_ptr = suh_opt orelse {
+        setGlobalError("suh_ptr is null", .{});
+        return -1;
+    };
+    const svh_ptr = svh_opt orelse {
+        setGlobalError("svh_ptr is null", .{});
+        return -1;
+    };
+    const out_ptr = out_w_opt orelse {
+        setGlobalError("out_w_ptr is null", .{});
+        return -1;
+    };
+    const k_pad = std.math.cast(usize, k_pad_u64) orelse {
+        setGlobalError("k_pad overflows usize", .{});
+        return -3;
+    };
+    const n_pad = std.math.cast(usize, n_pad_u64) orelse {
+        setGlobalError("n_pad overflows usize", .{});
+        return -3;
+    };
+    const trellis_len = std.math.cast(usize, trellis_len_u64) orelse {
+        setGlobalError("trellis_len overflows usize", .{});
+        return -3;
+    };
+    const cb = parseCodebook(codebook_id) orelse {
+        setGlobalError("invalid codebook id {d}", .{codebook_id});
+        return -2;
+    };
+    const width: params.Width = .{ .halves = halves };
+    params.validateOptions(.{ .width = width, .codebook = cb }) catch |err| {
+        setGlobalError("invalid dequant options: {s}", .{@errorName(err)});
+        return if (err == error.UnsupportedExl3Width) -2 else -3;
+    };
+    const elems = std.math.mul(usize, k_pad, n_pad) catch {
+        setGlobalError("output size overflow", .{});
+        return -3;
+    };
+    const suh: []const f16 = @as([*]const f16, @ptrCast(suh_ptr))[0..k_pad];
+    const svh: []const f16 = @as([*]const f16, @ptrCast(svh_ptr))[0..n_pad];
+    const trellis = trellis_ptr[0..trellis_len];
+
+    if (transpose_nk == 0) {
+        pack.dequantizeLayerF32(width, cb, trellis, suh, svh, k_pad, n_pad, out_ptr[0..elems]) catch |err| {
+            setGlobalError("dequantizeLayerF32 failed: {s}", .{@errorName(err)});
+            return -3;
+        };
+        return 0;
+    }
+
+    const tmp_kn = gpa.alloc(f32, elems) catch {
+        setGlobalError("OutOfMemory allocating transpose buffer", .{});
+        return -4;
+    };
+    defer gpa.free(tmp_kn);
+    pack.dequantizeLayerF32(width, cb, trellis, suh, svh, k_pad, n_pad, tmp_kn) catch |err| {
+        setGlobalError("dequantizeLayerF32 failed: {s}", .{@errorName(err)});
+        return -3;
+    };
+    transposeNkToKn(tmp_kn, out_ptr[0..elems], n_pad, k_pad);
+    return 0;
 }
 
 /// Returns the null-terminated last error string for `ctx`, or the global error if `ctx` is null.

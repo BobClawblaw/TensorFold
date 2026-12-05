@@ -22,19 +22,22 @@ _SKIP_SUBSTRINGS = (
     "rotary_emb", "inv_freq", "vision_model", "vision_tower", "visual.", "multi_modal_projector",
     "mm_projector", "ngram_embedding", "ple_embedding", "shared_expert_gate", "hyper_connection",
     "block_inject_weight", "input_mix_weight", "in_proj_a", "in_proj_b", "indexer.",
-    "patch_embed", "pos_embed",
+    "patch_embed", "pos_embed", "gate_kernel", "router_bias",
 )
 
 _ROUTER_RE = re.compile(r"(?:^|\.)(?:router|gate|block_sparse_moe\.gate|mlp\.gate)\.weight$")
 _STACKED_EXPERT_RE = re.compile(
     r"^(?P<base>.*\.experts)\.(?P<proj>gate_up_proj|down_proj|gate_proj|up_proj|w1|w2|w3)(?:\.weight)?$"
 )
+_ERGO_EXPERT_RE = re.compile(r"^(?P<base>.*layers\.\d+\.feed_forward\.(?:up_proj|down_proj))$")
 _HEAD_RE = re.compile(r"(?:^|\.)(?:lm_head|embed_out|output)(?:\.weight)?$")
-_EXPERT_RE = re.compile(r"(?:\.experts\.|\.switch_mlp\.|block_sparse_moe\.experts)")
-_ATTN_RE = re.compile(
-    r"(?:self_attn|attn\.|(?:^|\.)(?:q|k|v|o|qkv|wq|wk|wv|wo|q_a|q_b|kv_a|kv_b)_proj)"
+_EXPERT_RE = re.compile(
+    r"(?:\.experts\.|\.switch_mlp\.|block_sparse_moe\.experts|feed_forward\.(?:up_proj|down_proj)\.\d+)"
 )
-_MLP_RE = re.compile(r"(?:mlp\.|(?:^|\.)(?:gate|up|down|gate_up|fc1|fc2|w1|w2|w3)_proj)")
+_ATTN_RE = re.compile(
+    r"(?:self_attn|attn\.|attention\.(?:wqkv|wo)|(?:^|\.)(?:q|k|v|o|qkv|wq|wk|wv|wo|q_a|q_b|kv_a|kv_b)_proj)"
+)
+_MLP_RE = re.compile(r"(?:mlp\.|feed_forward\.|(?:^|\.)(?:gate|up|down|gate_up|fc1|fc2|w1|w2|w3)_proj)")
 
 
 def pad128(dim: int) -> int:
@@ -99,7 +102,8 @@ def is_stacked_expert_tensor(name: str, shape: Sequence[int], min_dim: int = 64)
     if len(shape) != 3:
         return False
     m = _STACKED_EXPERT_RE.match(name)
-    if m is None:
+    ergo_m = _ERGO_EXPERT_RE.match(name) if m is None else None
+    if m is None and ergo_m is None:
         return False
     low = name.lower()
     if any(tok in low for tok in ("vision_model", "vision_tower", "visual.")):
@@ -107,7 +111,7 @@ def is_stacked_expert_tensor(name: str, shape: Sequence[int], min_dim: int = 64)
     num_e, d1, d2 = int(shape[0]), int(shape[1]), int(shape[2])
     if num_e <= 0 or d1 <= 0 or d2 <= 0:
         return False
-    if m.group("proj") == "gate_up_proj":
+    if m is not None and m.group("proj") == "gate_up_proj":
         return (d1 % 2 == 0) and (min(d1 // 2, d2) >= int(min_dim))
     return min(d1, d2) >= int(min_dim)
 
@@ -118,12 +122,18 @@ def unpack_stacked_expert_specs(
     """Expand a rank-3 stacked expert tensor into per-expert LayerSpecs with role='expert'."""
     if not is_stacked_expert_tensor(name, shape, min_dim=min_dim):
         return []
-    m = _STACKED_EXPERT_RE.match(name)
-    assert m is not None
-    base, proj = m.group("base"), m.group("proj")
     num_e, d1, d2 = int(shape[0]), int(shape[1]), int(shape[2])
     limit = min(num_e, int(max_experts)) if max_experts is not None and max_experts > 0 else num_e
     specs: List[LayerSpec] = []
+    ergo_m = _ERGO_EXPERT_RE.match(name)
+    if ergo_m is not None:
+        base = ergo_m.group("base")
+        for e in range(limit):
+            specs.append(LayerSpec(name=f"{base}.{e}.weight", k=d1, n=d2, role="expert", transpose_nk=False))
+        return specs
+    m = _STACKED_EXPERT_RE.match(name)
+    assert m is not None
+    base, proj = m.group("base"), m.group("proj")
     if proj == "gate_up_proj":
         inter = d1 // 2
         for e in range(limit):
@@ -144,6 +154,7 @@ class LayerSpec:
     n: int
     role: str = ""
     proxy_errors: Optional[Dict[float, float]] = None
+    transpose_nk: bool = True
 
     def __post_init__(self) -> None:
         if not self.role:

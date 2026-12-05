@@ -38,6 +38,7 @@ pub const StackedExpertInfo = struct {
     base: []const u8,
     proj: []const u8,
     split_gate_up: bool,
+    transpose_nk: bool = true,
 };
 
 /// Parses a bit-width string ("4", "3.5", "2.5", "1.5", ...) into EXL3 halves (2 * bits).
@@ -228,6 +229,7 @@ pub fn isSkippedLinear(name: []const u8) bool {
         "lm_head",          "rotary",             "vision",           "visual",
         "router",           "shared_expert_gate", "hyper_connection", "block_inject_weight",
         "input_mix_weight", "in_proj_a",          "in_proj_b",        "indexer.",
+        "gate_kernel",
     };
     for (skip) |needle| {
         if (std.mem.indexOf(u8, name, needle) != null) return true;
@@ -235,9 +237,13 @@ pub fn isSkippedLinear(name: []const u8) bool {
     return false;
 }
 
-/// Identifies rank-3 stacked MoE expert tensors (e.g. `*.experts.gate_up_proj`, `*.experts.down_proj`).
+/// Identifies rank-3 stacked MoE expert tensors (Qwen/Mixtral `[E,N,K]` and Ergo `[E,K,N]`).
 pub fn parseStackedExpert(name: []const u8, t: st.Tensor) ?StackedExpertInfo {
     if (t.rank != 3 or !isFloatWeightDtype(t.dtype) or t.shape[0] == 0) return null;
+    if (std.mem.endsWith(u8, name, ".feed_forward.up_proj") or std.mem.endsWith(u8, name, ".feed_forward.down_proj")) {
+        if (@min(t.shape[1], t.shape[2]) < 64) return null;
+        return .{ .base = name, .proj = "", .split_gate_up = false, .transpose_nk = false };
+    }
     const stripped = if (std.mem.endsWith(u8, name, ".weight")) name[0 .. name.len - ".weight".len] else name;
     const marker = ".experts.";
     const idx = std.mem.lastIndexOf(u8, stripped, marker) orelse return null;
@@ -273,6 +279,12 @@ fn decodeElementF32(dt: st.DType, bytes: []const u8, idx: usize) f32 {
         .f32 => @bitCast(std.mem.readInt(u32, bytes[idx * 4 ..][0..4], .little)),
         else => 0.0,
     };
+}
+
+fn loadSliceDirectF32(a: Allocator, dt: st.DType, bytes: []const u8, elem_offset: usize, count: usize) ![]f32 {
+    const out = try a.alloc(f32, count);
+    for (0..count) |i| out[i] = decodeElementF32(dt, bytes, elem_offset + i);
+    return out;
 }
 
 fn loadSliceTransposedF32(a: Allocator, dt: st.DType, bytes: []const u8, elem_offset: usize, n_orig: usize, k_orig: usize) ![]f32 {
@@ -476,9 +488,17 @@ fn runQuant(a: Allocator, io: std.Io, out: *std.Io.Writer, err: *std.Io.Writer, 
             const t = try ck.get(name);
             if (parseStackedExpert(name, t)) |info| {
                 const num_experts = if (o.max_experts) |m| @min(t.shape[0], m) else t.shape[0];
-                const k_orig = t.shape[2];
                 for (0..num_experts) |e| {
-                    if (info.split_gate_up) {
+                    if (!info.transpose_nk) {
+                        const k_orig = t.shape[1];
+                        const n_orig = t.shape[2];
+                        const pfx = try std.fmt.allocPrint(a, "{s}.{d}", .{ info.base, e });
+                        defer a.free(pfx);
+                        const w_kn = try loadSliceDirectF32(a, t.dtype, t.bytes, e * k_orig * n_orig, k_orig * n_orig);
+                        defer a.free(w_kn);
+                        try emitOneLinear(a, io, out, &quantizer, &writer, pfx, w_kn, k_orig, n_orig, exp_halves, null, hess_dir, o, &q_count, &snr_sum);
+                    } else if (info.split_gate_up) {
+                        const k_orig = t.shape[2];
                         const inter = t.shape[1] / 2;
                         for ([_][]const u8{ "gate_proj", "up_proj" }, 0..) |sub, part| {
                             const pfx = try std.fmt.allocPrint(a, "{s}.{d}.{s}", .{ info.base, e, sub });
@@ -488,6 +508,7 @@ fn runQuant(a: Allocator, io: std.Io, out: *std.Io.Writer, err: *std.Io.Writer, 
                             try emitOneLinear(a, io, out, &quantizer, &writer, pfx, w_kn, k_orig, inter, exp_halves, null, hess_dir, o, &q_count, &snr_sum);
                         }
                     } else {
+                        const k_orig = t.shape[2];
                         const n_orig = t.shape[1];
                         const pfx = try std.fmt.allocPrint(a, "{s}.{d}.{s}", .{ info.base, e, info.proj });
                         defer a.free(pfx);
