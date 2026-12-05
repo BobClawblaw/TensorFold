@@ -154,20 +154,21 @@ pub fn encode(
         return;
     }
 
-    // 3a. Router (replicated: identical top-8 IDs and weights on both Macs)
+    // 3a. Router (parallel bf16Linear logits -> parallel top-8 selection; identical IDs & weights on both Macs)
+    K.bf16Linear(enc, s.normed_bf16, 0, l.norms_buf, l.gate_t_off, s.router_logits, 0, rows, H, c.num_experts, true);
+    enc.barrier();
     enc.setPipeline(K.router);
-    enc.setBuffer(s.normed_bf16, 0, 0);
-    enc.setBuffer(l.norms_buf, l.gate_t_off, 1);
-    enc.setBuffer(l.norms_buf, l.router_bias_off, 2);
-    enc.setBuffer(s.router_ids, 0, 3);
-    enc.setBuffer(s.router_w, 0, 4);
+    enc.setBuffer(s.router_logits, 0, 0);
+    enc.setBuffer(l.norms_buf, l.router_bias_off, 1);
+    enc.setBuffer(s.router_ids, 0, 2);
+    enc.setBuffer(s.router_w, 0, 3);
     enc.setValue(kn.RouterArgs{
         .rows = rows,
         .hidden = H,
         .n_experts = c.num_experts,
         .top_k = c.num_experts_per_tok,
         .routed_scale = c.moe_routed_scaling_factor,
-    }, 5);
+    }, 4);
     enc.dispatchGroups(.{ .width = 1, .height = rows }, .{ .width = 256 });
     enc.barrier();
 
@@ -237,7 +238,7 @@ pub fn encode(
     enc.setBuffer(l.norms_buf, l.expert_norm_off, 3);
     enc.setBuffer(moe_dst_buf, moe_dst_off, 4);
     enc.setValue(kn.CombineArgs{ .rows = rows, .hidden = H, .top_k = c.num_experts_per_tok, .e_lo = ep.lo, .e_hi = ep.hi, .eps = c.rms_norm_eps }, 5);
-    enc.dispatchGroups(.{ .width = 1, .height = rows }, .{ .width = 256 });
+    enc.dispatchGroups(.{ .width = 1, .height = rows }, .{ .width = 1024 });
     enc.barrier();
 
     // 3c. Shared Expert (TP=2): writes FP32 partial right after routed partial in pair.part() (single RDMA exchange!)
@@ -308,7 +309,7 @@ fn encodeResidualSingle(
         .x_seq = 0,
         .eps = eps,
     }, 8);
-    enc.dispatchGroups(.{ .width = 1, .height = rows }, .{ .width = 256 });
+    enc.dispatchGroups(.{ .width = 1, .height = rows }, .{ .width = 1024 });
 }
 
 fn encodeExl3Grouped(

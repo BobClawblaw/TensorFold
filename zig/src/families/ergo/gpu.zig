@@ -84,6 +84,7 @@ pub const Scratch = struct {
     dense_act_bf16: mtl.Buffer,
     delta_f32: mtl.Buffer,
     shared_f32: mtl.Buffer,
+    router_logits: mtl.Buffer,
     router_ids: mtl.Buffer,
     router_local_ids: mtl.Buffer,
     router_w: mtl.Buffer,
@@ -134,6 +135,8 @@ pub const Scratch = struct {
         errdefer delta_f32.deinit();
         const shared_f32 = try device.buffer(@as(usize, max_r) * H * 4, opts);
         errdefer shared_f32.deinit();
+        const router_logits = try device.buffer(@as(usize, max_r) * c.num_experts * 4, opts);
+        errdefer router_logits.deinit();
         const router_ids = try device.buffer(pairs * 4, opts);
         errdefer router_ids.deinit();
         const router_local_ids = try device.buffer(pairs * 4, opts);
@@ -170,6 +173,7 @@ pub const Scratch = struct {
             .dense_act_bf16 = dense_act_bf16,
             .delta_f32 = delta_f32,
             .shared_f32 = shared_f32,
+            .router_logits = router_logits,
             .router_ids = router_ids,
             .router_local_ids = router_local_ids,
             .router_w = router_w,
@@ -197,6 +201,7 @@ pub const Scratch = struct {
         s.dense_act_bf16.deinit();
         s.delta_f32.deinit();
         s.shared_f32.deinit();
+        s.router_logits.deinit();
         s.router_ids.deinit();
         s.router_local_ids.deinit();
         s.router_w.deinit();

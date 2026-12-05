@@ -249,6 +249,6 @@ pub const Kernels = struct {
             .x_seq = @truncate(ex.x),
             .eps = eps,
         }, 8);
-        e.dispatchGroups(.{ .width = 1, .height = rows }, .{ .width = 256 });
+        e.dispatchGroups(.{ .width = 1, .height = rows }, .{ .width = 1024 });
     }
 };

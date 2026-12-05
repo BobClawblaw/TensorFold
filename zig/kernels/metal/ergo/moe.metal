@@ -11,56 +11,57 @@ struct ErgoRouterArgs {
   float routed_scale, pad0, pad1, pad2;
 };
 
-// Sigmoid + router_bias top-k router: w / (sum + 1e-20) * routed_scale rounded to BF16.
-kernel void ergo_router(const device bfloat* x [[buffer(0)]], const device bfloat* gate_t [[buffer(1)]],
-                        const device float* bias [[buffer(2)]], device uint* out_ids [[buffer(3)]],
-                        device float* out_w [[buffer(4)]], constant ErgoRouterArgs& a [[buffer(5)]],
-                        uint2 gid [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
-                        ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+// Parallel sigmoid + router_bias top-k over precomputed router logits[rows, n_experts] fp32 (256 threads/row).
+kernel void ergo_router(const device float* logits [[buffer(0)]], const device float* bias [[buffer(1)]],
+                        device uint* out_ids [[buffer(2)]], device float* out_w [[buffer(3)]],
+                        constant ErgoRouterArgs& a [[buffer(4)]], uint2 gid [[threadgroup_position_in_grid]],
+                        ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
+                        ushort lane [[thread_index_in_simdgroup]]) {
   const uint row = gid.y;
   if (row >= a.rows) return;
-  const device bfloat4* xp = (const device bfloat4*)(x + ulong(row) * a.hidden);
-  const uint h4 = a.hidden >> 2;
+  const bool valid = tid < a.n_experts;
+  float lg = valid ? logits[ulong(row) * a.n_experts + tid] : -INFINITY;
+  float p = valid ? ((lg >= 0.0f) ? (1.0f / (1.0f + exp(-lg))) : (exp(lg) / (1.0f + exp(lg)))) : 0.0f;
+  float sc = valid ? (p + bias[tid]) : -INFINITY;
 
-  threadgroup float probs[256];
-  threadgroup float scores[256];
-  for (uint e = sg; e < a.n_experts; e += 8u) {
-    const device bfloat4* gp = (const device bfloat4*)(gate_t + ulong(e) * a.hidden);
-    float acc = 0.0f;
-    for (uint i = lane; i < h4; i += 32u) {
-      float4 xv = float4(xp[i]);
-      float4 gv = float4(gp[i]);
-      acc = fma(xv.x, gv.x, fma(xv.y, gv.y, fma(xv.z, gv.z, fma(xv.w, gv.w, acc))));
+  threadgroup float sg_val[8];
+  threadgroup uint sg_idx[8];
+  threadgroup uint chosen_id[16];
+  threadgroup float chosen_p[16];
+
+  for (uint k = 0; k < a.top_k; ++k) {
+    float bv = sc;
+    uint bi = uint(tid);
+    for (ushort o = 16; o > 0; o >>= 1) {
+      float ov = simd_shuffle_xor(bv, o);
+      uint oi = simd_shuffle_xor(bi, o);
+      if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
     }
-    float logit = simd_sum(acc);
-    if (lane == 0) {
-      float p = (logit >= 0.0f) ? (1.0f / (1.0f + exp(-logit))) : (exp(logit) / (1.0f + exp(logit)));
-      probs[e] = p;
-      scores[e] = p + bias[e];
+    if (lane == 0) { sg_val[sg] = bv; sg_idx[sg] = bi; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+      float v = (lane < 8) ? sg_val[lane] : -INFINITY;
+      uint idx = (lane < 8) ? sg_idx[lane] : 0xFFFFFFFFu;
+      for (ushort o = 4; o > 0; o >>= 1) {
+        float ov = simd_shuffle_xor(v, o);
+        uint oi = simd_shuffle_xor(idx, o);
+        if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
+      }
+      if (lane == 0) chosen_id[k] = idx;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (uint(tid) == chosen_id[k]) {
+      chosen_p[k] = p;
+      sc = -INFINITY;
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  if (tid == 0) {
-    uint ids[16];
-    float ws[16];
+  if (tid < a.top_k) {
     float denom = 0.0f;
-    for (uint k = 0; k < a.top_k; ++k) {
-      float bv = -INFINITY;
-      uint bi = 0;
-      for (uint e = 0; e < a.n_experts; ++e) {
-        if (scores[e] > bv) { bv = scores[e]; bi = e; }
-      }
-      ids[k] = bi;
-      ws[k] = probs[bi];
-      denom += probs[bi];
-      scores[bi] = -INFINITY;
-    }
+    for (uint k = 0; k < a.top_k; ++k) denom += chosen_p[k];
     const ulong base = ulong(row) * a.top_k;
-    for (uint k = 0; k < a.top_k; ++k) {
-      out_ids[base + k] = ids[k];
-      out_w[base + k] = float(bfloat((ws[k] / (denom + 1e-20f)) * a.routed_scale));
-    }
+    out_ids[base + tid] = chosen_id[tid];
+    out_w[base + tid] = float(bfloat((chosen_p[tid] / (denom + 1e-20f)) * a.routed_scale));
   }
 }
 
@@ -152,7 +153,7 @@ struct ErgoCombineArgs {
   float eps;
 };
 
-// Per-expert RMSNorm on local [e_lo, e_hi) experts + weighted FP32 sum into dst_f32[rows, hidden].
+// 1024-thread float4 per-expert RMSNorm on local [e_lo, e_hi) experts + weighted FP32 sum into dst_f32[rows, hidden].
 kernel void ergo_expert_rmsnorm_combine_f32(const device float* expert_out [[buffer(0)]],
                                             const device uint* expert_ids [[buffer(1)]],
                                             const device float* expert_w [[buffer(2)]],
@@ -165,46 +166,53 @@ kernel void ergo_expert_rmsnorm_combine_f32(const device float* expert_out [[buf
                                             ushort lane [[thread_index_in_simdgroup]]) {
   const uint row = gid.y;
   if (row >= a.rows) return;
-  const uint H = a.hidden;
-
+  const uint H = a.hidden, h4 = H >> 2;
   threadgroup float tg_inv[16];
   threadgroup uint tg_le[16];
   threadgroup float tg_w[16];
   threadgroup uint tg_local[16];
+  threadgroup float sg_sq[32];
 
-  for (uint k = sg; k < a.top_k; k += 8u) {
-    const ulong pair = ulong(row) * a.top_k + k;
+  const uint k_slot = sg >> 2;
+  const uint sub_tid = (sg & 3u) * 32u + lane;
+  if (k_slot < a.top_k) {
+    const ulong pair = ulong(row) * a.top_k + k_slot;
     const uint ge = expert_ids[pair];
     const bool mine = (ge >= a.e_lo && ge < a.e_hi);
     float sq = 0.0f;
     if (mine) {
-      const device float* yk = expert_out + pair * H;
-      for (uint c = lane; c < H; c += 32u) {
-        float v = yk[c];
-        sq = fma(v, v, sq);
+      const device float4* yk = (const device float4*)(expert_out + pair * H);
+      for (uint i = sub_tid; i < h4; i += 128u) {
+        float4 v = yk[i];
+        sq = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, sq))));
       }
       sq = simd_sum(sq);
     }
-    if (lane == 0) {
-      tg_local[k] = mine ? 1u : 0u;
-      tg_le[k] = mine ? (ge - a.e_lo) : 0u;
-      tg_w[k] = expert_w[pair];
-      tg_inv[k] = mine ? rsqrt(sq / float(H) + a.eps) : 0.0f;
+    if (lane == 0) sg_sq[sg] = sq;
+    if (sub_tid == 0) {
+      tg_local[k_slot] = mine ? 1u : 0u;
+      tg_le[k_slot] = mine ? (ge - a.e_lo) : 0u;
+      tg_w[k_slot] = expert_w[pair];
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < a.top_k) {
+    float tot = sg_sq[tid * 4u] + sg_sq[tid * 4u + 1u] + sg_sq[tid * 4u + 2u] + sg_sq[tid * 4u + 3u];
+    tg_inv[tid] = (tg_local[tid] != 0u) ? rsqrt(tot / float(H) + a.eps) : 0.0f;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  device float* dst = dst_f32 + ulong(row) * H;
-  for (uint c = tid; c < H; c += 256u) {
-    float acc = 0.0f;
+  device float4* dst = (device float4*)(dst_f32 + ulong(row) * H);
+  for (uint i = tid; i < h4; i += 1024u) {
+    float4 acc = float4(0.0f);
     for (uint k = 0; k < a.top_k; ++k) {
       if (tg_local[k] == 0u) continue;
       const ulong pair = ulong(row) * a.top_k + k;
-      float yv = expert_out[pair * H + c];
-      bfloat yn = bfloat(yv * tg_inv[k] * norm_scale[ulong(tg_le[k]) * H + c]);
-      acc = fma(tg_w[k], float(yn), acc);
+      float4 yv = ((const device float4*)(expert_out + pair * H))[i];
+      float4 ns = ((const device float4*)(norm_scale + ulong(tg_le[k]) * H))[i];
+      acc = fma(float4(tg_w[k]), float4(bfloat4(yv * tg_inv[k] * ns)), acc);
     }
-    dst[c] = acc;
+    dst[i] = acc;
   }
 }
 
@@ -339,8 +347,11 @@ void ergo_exl3_mul1_grouped(const device half* X [[buffer(0)]], const device Erg
 
   const uint steps = K / (16u * SK);
   const uint k_sg = uint(sg) * steps;
-  const device uchar* base0 = d->trellis + ulong(k_sg) * ks + ulong(w0 / 16u) * ns;
-  const device uchar* base1 = base0 + ns;
+  const bool strip_pair = (fast10 && ks == 320u);
+  const device uchar* base0 = strip_pair
+      ? (d->trellis + ulong(tg.x) * ns + ulong(k_sg) * 320u)
+      : (d->trellis + ulong(k_sg) * ks + ulong(w0 / 16u) * ns);
+  const device uchar* base1 = strip_pair ? (base0 + 160u) : (base0 + ns);
 
   using namespace mpp::tensor_ops;
   constexpr auto shape = matmul2d_descriptor(16, 32, 16, false, true, false,

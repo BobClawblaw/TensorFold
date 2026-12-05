@@ -268,7 +268,7 @@ pub fn loadLayer(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.Shard
         try readTransposedRowsBf16(gpa, ck, sdn_loc, c.shared_intermediate_size, H, sp.lo, sp.len(), ffn_down.slice(u16, H * sp.len()));
 
         routed = switch (c.quant) {
-            .exl3 => .{ .exl3 = try loadExl3Moe(device, ck, c, prefix, li, ep) },
+            .exl3 => .{ .exl3 = try loadExl3Moe(gpa, device, ck, c, prefix, li, ep) },
             .mxfp4 => .{ .mxfp4 = try loadMxfp4Moe(device, ck, c, prefix, li, ep) },
             .bf16 => return error.UnsupportedBf16Moe,
         };
@@ -300,13 +300,13 @@ pub fn loadLayer(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.Shard
     };
 }
 
-fn loadExl3Moe(device: mtl.Device, ck: *const sr.ShardReader, c: *const cfg.Config, prefix: []const u8, li: usize, ep: cfg.Part) !Exl3Moe {
-    const up = try loadExl3Group(device, ck, prefix, li, "up_proj", c.hidden_size, c.moe_intermediate_size, ep);
+fn loadExl3Moe(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.ShardReader, c: *const cfg.Config, prefix: []const u8, li: usize, ep: cfg.Part) !Exl3Moe {
+    const up = try loadExl3Group(gpa, device, ck, prefix, li, "up_proj", c.hidden_size, c.moe_intermediate_size, ep);
     errdefer {
         up.buf.deinit();
         up.desc.deinit();
     }
-    const dn = try loadExl3Group(device, ck, prefix, li, "down_proj", c.moe_intermediate_size, c.hidden_size, ep);
+    const dn = try loadExl3Group(gpa, device, ck, prefix, li, "down_proj", c.moe_intermediate_size, c.hidden_size, ep);
     return .{
         .up_buf = up.buf,
         .up_desc = up.desc,
@@ -318,15 +318,17 @@ fn loadExl3Moe(device: mtl.Device, ck: *const sr.ShardReader, c: *const cfg.Conf
     };
 }
 
-fn loadExl3Group(device: mtl.Device, ck: *const sr.ShardReader, prefix: []const u8, li: usize, proj: []const u8, k: usize, n: usize, ep: cfg.Part) !struct { buf: mtl.Buffer, desc: mtl.Buffer } {
+fn loadExl3Group(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.ShardReader, prefix: []const u8, li: usize, proj: []const u8, k: usize, n: usize, ep: cfg.Part) !struct { buf: mtl.Buffer, desc: mtl.Buffer } {
     var kbuf: [224]u8 = undefined;
     const kt = k / 16;
     const nt = n / 16;
     var total_bytes: usize = 0;
+    var max_trellis: usize = 0;
     for (ep.lo..ep.hi) |e| {
         const t = try ck.get(try std.fmt.bufPrint(&kbuf, "{s}layers.{d}.feed_forward.{s}.{d}.trellis", .{ prefix, li, proj, e }));
         if (t.dtype != .i16 or t.rank != 3 or t.shape[0] != kt or t.shape[1] != nt) return error.UnexpectedTensor;
         total_bytes = align64(total_bytes) + t.len;
+        if (t.len > max_trellis) max_trellis = t.len;
         const su = try ck.get(try std.fmt.bufPrint(&kbuf, "{s}layers.{d}.feed_forward.{s}.{d}.suh", .{ prefix, li, proj, e }));
         total_bytes = align64(total_bytes) + su.len;
         const sv = try ck.get(try std.fmt.bufPrint(&kbuf, "{s}layers.{d}.feed_forward.{s}.{d}.svh", .{ prefix, li, proj, e }));
@@ -338,13 +340,36 @@ fn loadExl3Group(device: mtl.Device, ck: *const sr.ShardReader, prefix: []const 
     const desc_buf = try device.buffer(@as(usize, ep.len()) * @sizeOf(exl3.ExpertDescriptor), opts);
     errdefer desc_buf.deinit();
     const descs = desc_buf.slice(exl3.ExpertDescriptor, ep.len());
+    const raw_tmp = try gpa.alloc(u8, max_trellis);
+    defer gpa.free(raw_tmp);
 
     var off: usize = 0;
     for (ep.lo..ep.hi, 0..) |e, idx| {
         const t_loc = try ck.get(try std.fmt.bufPrint(&kbuf, "{s}layers.{d}.feed_forward.{s}.{d}.trellis", .{ prefix, li, proj, e }));
+        const cb: exl3.format.Codebook = if (ck.getOptional(try std.fmt.bufPrint(&kbuf, "{s}layers.{d}.feed_forward.{s}.{d}.mul1", .{ prefix, li, proj, e })) != null)
+            .mul1
+        else if (ck.getOptional(try std.fmt.bufPrint(&kbuf, "{s}layers.{d}.feed_forward.{s}.{d}.mcg", .{ prefix, li, proj, e })) != null)
+            .mcg
+        else
+            .inst3;
+        const halves: u16 = @intCast(t_loc.shape[2] / 8);
+        const strip_pair = halves == 10 and cb == .mul1 and (nt & 1) == 0;
+
         off = align64(off);
         const t_off = off;
-        try ck.read(t_loc, buf.contents()[off..][0..t_loc.len]);
+        if (strip_pair) {
+            try ck.read(t_loc, raw_tmp[0..t_loc.len]);
+            const dst = buf.contents()[off..][0..t_loc.len];
+            // Repack [kt, nt, 160B] -> K-contiguous [nt/2, kt, 320B] for linear Metal streaming.
+            for (0..kt) |ki| {
+                const src_k = raw_tmp[ki * nt * 160 ..];
+                for (0..nt / 2) |np| {
+                    @memcpy(dst[(np * kt + ki) * 320 ..][0..320], src_k[np * 320 ..][0..320]);
+                }
+            }
+        } else {
+            try ck.read(t_loc, buf.contents()[off..][0..t_loc.len]);
+        }
         off += t_loc.len;
 
         const su_loc = try ck.get(try std.fmt.bufPrint(&kbuf, "{s}layers.{d}.feed_forward.{s}.{d}.suh", .{ prefix, li, proj, e }));
@@ -359,14 +384,6 @@ fn loadExl3Group(device: mtl.Device, ck: *const sr.ShardReader, prefix: []const 
         try ck.read(sv_loc, buf.contents()[off..][0..sv_loc.len]);
         off += sv_loc.len;
 
-        const cb: exl3.format.Codebook = if (ck.getOptional(try std.fmt.bufPrint(&kbuf, "{s}layers.{d}.feed_forward.{s}.{d}.mul1", .{ prefix, li, proj, e })) != null)
-            .mul1
-        else if (ck.getOptional(try std.fmt.bufPrint(&kbuf, "{s}layers.{d}.feed_forward.{s}.{d}.mcg", .{ prefix, li, proj, e })) != null)
-            .mcg
-        else
-            .inst3;
-
-        const halves: u16 = @intCast(t_loc.shape[2] / 8);
         descs[idx] = try exl3.descriptor(.{
             .trellis = .{ .buffer = buf, .offset = t_off },
             .suh = .{ .buffer = buf, .offset = su_off },
@@ -376,6 +393,10 @@ fn loadExl3Group(device: mtl.Device, ck: *const sr.ShardReader, prefix: []const 
             .width = .{ .halves = halves },
             .codebook = cb,
         });
+        if (strip_pair) {
+            descs[idx].tile_k_stride = 320;
+            descs[idx].tile_n_stride = @as(u64, kt) * 320;
+        }
     }
     return .{ .buf = buf, .desc = desc_buf };
 }

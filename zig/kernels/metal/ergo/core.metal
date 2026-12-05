@@ -13,15 +13,23 @@ inline float ergo_tg_sum(float v, threadgroup float* scratch, ushort sg, ushort 
   return tot;
 }
 
-inline void ergo_spherical(float s, thread float& branch_coef, thread float& res_coef) {
-  float sig = (s >= 0.0f) ? (1.0f / (1.0f + exp(-s))) : (exp(s) / (1.0f + exp(s)));
-  branch_coef = sig;
-  if (s < 1.0f) {
-    res_coef = sqrt(max(1.0f - sig * sig, 0.0f));
-  } else {
-    float es = exp(-s);
-    res_coef = sig * sqrt(fma(2.0f, es, es * es));
+inline float ergo_tg_sum32(float v, threadgroup float* sh, ushort sg, ushort lane) {
+  v = simd_sum(v);
+  if (lane == 0) sh[sg] = v;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    float tot = simd_sum(sh[lane]);
+    if (lane == 0) sh[0] = tot;
   }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return sh[0];
+}
+
+inline float2 ergo_spherical2(float s) {
+  float sig = (s >= 0.0f) ? (1.0f / (1.0f + exp(-s))) : (exp(s) / (1.0f + exp(s)));
+  if (s < 1.0f) return float2(sig, sqrt(max(1.0f - sig * sig, 0.0f)));
+  float es = exp(-s);
+  return float2(sig, sig * sqrt(fma(2.0f, es, es * es)));
 }
 
 struct ErgoEmbedArgs {
@@ -371,7 +379,7 @@ struct ErgoResidualArgs {
   float eps, pad;
 };
 
-// Single-Mac spherical residual + optional shared RMSNorm + next RMSNorm.
+// Single-Mac 1024-thread float4 register-cached spherical residual + optional shared RMSNorm + next norm.
 kernel void ergo_residual_norm_single(const device float* branch_f32 [[buffer(0)]],
                                       const device float* shared_f32 [[buffer(1)]],
                                       const device float* shared_scale [[buffer(2)]],
@@ -387,51 +395,59 @@ kernel void ergo_residual_norm_single(const device float* branch_f32 [[buffer(0)
                                       ushort lane [[thread_index_in_simdgroup]]) {
   const uint row = gid.y;
   if (row >= a.rows) return;
-  const uint H = a.hidden;
-  const ulong off = ulong(row) * H;
-  threadgroup float sh[8];
+  const uint H = a.hidden, h4 = H >> 2;
+  const ulong off4 = (ulong(row) * H) >> 2;
+  threadgroup float sh[32];
+  const device float4 *b4 = (const device float4*)branch_f32, *s4 = (const device float4*)shared_f32;
+  const device float4 *ss4 = (const device float4*)shared_scale, *pw4 = (const device float4*)post_w;
+  const device float4 *rs4 = (const device float4*)res_scale, *nw4 = (const device float4*)next_w;
+  device float4* res4 = (device float4*)residual;
+  device bfloat4* out4 = (device bfloat4*)next_in;
 
-  float inv_s = 0.0f;
-  if (a.has_shared != 0) {
-    float sq_s = 0.0f;
-    for (uint c = tid; c < H; c += 256) {
-      float v = float(bfloat(shared_f32[off + c]));
-      sq_s = fma(v, v, sq_s);
+  float4 bv[2], sv[2];
+  float sq_s = 0.0f;
+  for (uint j = 0; j < 2u; ++j) {
+    uint i = tid + j * 1024u;
+    if (i < h4) {
+      bv[j] = float4(bfloat4(b4[off4 + i]));
+      if (a.has_shared != 0) {
+        sv[j] = float4(bfloat4(s4[off4 + i]));
+        sq_s = fma(sv[j].x, sv[j].x, fma(sv[j].y, sv[j].y, fma(sv[j].z, sv[j].z, fma(sv[j].w, sv[j].w, sq_s))));
+      }
     }
-    inv_s = rsqrt(ergo_tg_sum(sq_s, sh, sg, lane) / float(H) + a.eps);
   }
+  float inv_s = (a.has_shared != 0) ? rsqrt(ergo_tg_sum32(sq_s, sh, sg, lane) / float(H) + a.eps) : 0.0f;
   float sq_b = 0.0f;
-  for (uint c = tid; c < H; c += 256) {
-    float bv = float(bfloat(branch_f32[off + c]));
-    if (a.has_shared != 0) {
-      bfloat sn = bfloat(float(bfloat(shared_f32[off + c])) * inv_s * shared_scale[c]);
-      bv = float(bfloat(bv + float(sn)));
+  for (uint j = 0; j < 2u; ++j) {
+    uint i = tid + j * 1024u;
+    if (i < h4) {
+      if (a.has_shared != 0) bv[j] = float4(bfloat4(bv[j] + float4(bfloat4(sv[j] * inv_s * ss4[i]))));
+      sq_b = fma(bv[j].x, bv[j].x, fma(bv[j].y, bv[j].y, fma(bv[j].z, bv[j].z, fma(bv[j].w, bv[j].w, sq_b))));
     }
-    sq_b = fma(bv, bv, sq_b);
   }
-  float inv_b = rsqrt(ergo_tg_sum(sq_b, sh, sg, lane) / float(H) + a.eps);
-
+  float inv_b = rsqrt(ergo_tg_sum32(sq_b, sh, sg, lane) / float(H) + a.eps);
+  float4 rn[2];
   float sq_r = 0.0f;
-  for (uint c = tid; c < H; c += 256) {
-    float bv = float(bfloat(branch_f32[off + c]));
-    if (a.has_shared != 0) {
-      bfloat sn = bfloat(float(bfloat(shared_f32[off + c])) * inv_s * shared_scale[c]);
-      bv = float(bfloat(bv + float(sn)));
+  for (uint j = 0; j < 2u; ++j) {
+    uint i = tid + j * 1024u;
+    if (i < h4) {
+      float4 s = rs4[i];
+      float2 c0 = ergo_spherical2(s.x), c1 = ergo_spherical2(s.y), c2 = ergo_spherical2(s.z), c3 = ergo_spherical2(s.w);
+      rn[j] = fma(float4(c0.x, c1.x, c2.x, c3.x), bv[j] * inv_b * pw4[i], float4(c0.y, c1.y, c2.y, c3.y) * res4[off4 + i]);
+      res4[off4 + i] = rn[j];
+      sq_r = fma(rn[j].x, rn[j].x, fma(rn[j].y, rn[j].y, fma(rn[j].z, rn[j].z, fma(rn[j].w, rn[j].w, sq_r))));
     }
-    float bn = bv * inv_b * post_w[c];
-    float bc, rc;
-    ergo_spherical(res_scale[c], bc, rc);
-    float rn = fma(bc, bn, rc * residual[off + c]);
-    residual[off + c] = rn;
-    sq_r = fma(rn, rn, sq_r);
   }
   if (a.has_next_norm != 0) {
-    float inv_r = rsqrt(ergo_tg_sum(sq_r, sh, sg, lane) / float(H) + a.eps);
-    for (uint c = tid; c < H; c += 256) next_in[off + c] = bfloat(residual[off + c] * inv_r * next_w[c]);
+    float inv_r = rsqrt(ergo_tg_sum32(sq_r, sh, sg, lane) / float(H) + a.eps);
+    for (uint j = 0; j < 2u; ++j) {
+      uint i = tid + j * 1024u;
+      if (i < h4) out4[off4 + i] = bfloat4(rn[j] * inv_r * nw4[i]);
+    }
   }
 }
 
-// Fused 2-Mac TB5 RDMA fixed-order sum + optional RMSNorm + spherical residual + next norm (MTLSharedEvent).
+// Fused 2-Mac 1024-thread float4 single-pass RDMA sum + optional RMSNorm + spherical residual + next norm.
 kernel void ergo_pair_residual_norm(const device float* mine [[buffer(0)]], const device float* peer [[buffer(1)]],
                                     const device float* shared_scale [[buffer(2)]],
                                     const device float* post_w [[buffer(3)]],
@@ -445,62 +461,58 @@ kernel void ergo_pair_residual_norm(const device float* mine [[buffer(0)]], cons
                                     ushort lane [[thread_index_in_simdgroup]]) {
   const uint row = gid.y;
   if (row >= a.rows) return;
+  const uint H = a.hidden, h4 = H >> 2;
+  const ulong off4 = (ulong(row) * H) >> 2, sh4 = (ulong(a.rows) * H) >> 2;
+  threadgroup float sh[32];
+  const device float4 *m4 = (const device float4*)mine, *p4 = (const device float4*)peer;
+  const device float4 *ss4 = (const device float4*)shared_scale, *pw4 = (const device float4*)post_w;
+  const device float4 *rs4 = (const device float4*)res_scale, *nw4 = (const device float4*)next_w;
+  device float4* res4 = (device float4*)residual;
+  device bfloat4* out4 = (device bfloat4*)next_in;
 
-  const uint H = a.hidden;
-  const ulong off = ulong(row) * H;
-  const ulong sh_base = ulong(a.rows) * H;
-  threadgroup float sh[8];
-
-  float inv_s = 0.0f;
-  if (a.has_shared != 0) {
-    float sq_s = 0.0f;
-    for (uint c = tid; c < H; c += 256) {
-      ulong at = sh_base + off + c;
-      float o = peer[at];
-      float sv = float(bfloat(a.rank == 0 ? (mine[at] + o) : (o + mine[at])));
-      sq_s = fma(sv, sv, sq_s);
+  float4 bv[2], sv[2];
+  float sq_s = 0.0f;
+  for (uint j = 0; j < 2u; ++j) {
+    uint i = tid + j * 1024u;
+    if (i < h4) {
+      ulong at = off4 + i;
+      float4 mv = m4[at], pv = p4[at];
+      bv[j] = float4(bfloat4(a.rank == 0 ? (mv + pv) : (pv + mv)));
+      if (a.has_shared != 0) {
+        float4 smv = m4[sh4 + at], spv = p4[sh4 + at];
+        sv[j] = float4(bfloat4(a.rank == 0 ? (smv + spv) : (spv + smv)));
+        sq_s = fma(sv[j].x, sv[j].x, fma(sv[j].y, sv[j].y, fma(sv[j].z, sv[j].z, fma(sv[j].w, sv[j].w, sq_s))));
+      }
     }
-    inv_s = rsqrt(ergo_tg_sum(sq_s, sh, sg, lane) / float(H) + a.eps);
   }
-
+  float inv_s = (a.has_shared != 0) ? rsqrt(ergo_tg_sum32(sq_s, sh, sg, lane) / float(H) + a.eps) : 0.0f;
   float sq_b = 0.0f;
-  for (uint c = tid; c < H; c += 256) {
-    ulong at = off + c;
-    float o = peer[at];
-    float bv = float(bfloat(a.rank == 0 ? (mine[at] + o) : (o + mine[at])));
-    if (a.has_shared != 0) {
-      ulong sat = sh_base + at;
-      float so = peer[sat];
-      float sv = float(bfloat(a.rank == 0 ? (mine[sat] + so) : (so + mine[sat])));
-      bfloat sn = bfloat(sv * inv_s * shared_scale[c]);
-      bv = float(bfloat(bv + float(sn)));
+  for (uint j = 0; j < 2u; ++j) {
+    uint i = tid + j * 1024u;
+    if (i < h4) {
+      if (a.has_shared != 0) bv[j] = float4(bfloat4(bv[j] + float4(bfloat4(sv[j] * inv_s * ss4[i]))));
+      sq_b = fma(bv[j].x, bv[j].x, fma(bv[j].y, bv[j].y, fma(bv[j].z, bv[j].z, fma(bv[j].w, bv[j].w, sq_b))));
     }
-    sq_b = fma(bv, bv, sq_b);
   }
-  float inv_b = rsqrt(ergo_tg_sum(sq_b, sh, sg, lane) / float(H) + a.eps);
-
+  float inv_b = rsqrt(ergo_tg_sum32(sq_b, sh, sg, lane) / float(H) + a.eps);
+  float4 rn[2];
   float sq_r = 0.0f;
-  for (uint c = tid; c < H; c += 256) {
-    ulong at = off + c;
-    float o = peer[at];
-    float bv = float(bfloat(a.rank == 0 ? (mine[at] + o) : (o + mine[at])));
-    if (a.has_shared != 0) {
-      ulong sat = sh_base + at;
-      float so = peer[sat];
-      float sv = float(bfloat(a.rank == 0 ? (mine[sat] + so) : (so + mine[sat])));
-      bfloat sn = bfloat(sv * inv_s * shared_scale[c]);
-      bv = float(bfloat(bv + float(sn)));
+  for (uint j = 0; j < 2u; ++j) {
+    uint i = tid + j * 1024u;
+    if (i < h4) {
+      float4 s = rs4[i];
+      float2 c0 = ergo_spherical2(s.x), c1 = ergo_spherical2(s.y), c2 = ergo_spherical2(s.z), c3 = ergo_spherical2(s.w);
+      rn[j] = fma(float4(c0.x, c1.x, c2.x, c3.x), bv[j] * inv_b * pw4[i], float4(c0.y, c1.y, c2.y, c3.y) * res4[off4 + i]);
+      res4[off4 + i] = rn[j];
+      sq_r = fma(rn[j].x, rn[j].x, fma(rn[j].y, rn[j].y, fma(rn[j].z, rn[j].z, fma(rn[j].w, rn[j].w, sq_r))));
     }
-    float bn = bv * inv_b * post_w[c];
-    float bc, rc;
-    ergo_spherical(res_scale[c], bc, rc);
-    float rn = fma(bc, bn, rc * residual[off + c]);
-    residual[off + c] = rn;
-    sq_r = fma(rn, rn, sq_r);
   }
   if (a.has_next_norm != 0) {
-    float inv_r = rsqrt(ergo_tg_sum(sq_r, sh, sg, lane) / float(H) + a.eps);
-    for (uint c = tid; c < H; c += 256) next_in[off + c] = bfloat(residual[off + c] * inv_r * next_w[c]);
+    float inv_r = rsqrt(ergo_tg_sum32(sq_r, sh, sg, lane) / float(H) + a.eps);
+    for (uint j = 0; j < 2u; ++j) {
+      uint i = tid + j * 1024u;
+      if (i < h4) out4[off4 + i] = bfloat4(rn[j] * inv_r * nw4[i]);
+    }
   }
 }
 
