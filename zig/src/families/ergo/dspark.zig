@@ -11,7 +11,7 @@ const mdl = @import("model.zig");
 const markov_parts: u32 = 256;
 
 const TapArgs = extern struct { rows: u32, hidden: u32, num_taps: u32, tap_idx: u32 };
-const NormArgs = extern struct { rows: u32, hidden: u32, rank: u32, has_pair: u32, eps: f32 };
+const NormArgs = extern struct { rows: u32, hidden: u32, rank: u32, has_pair: u32, x_seq: u32 = 0, eps: f32 };
 const QkArgs = extern struct { rows: u32, num_heads: u32, num_kv_heads: u32, pos0: u32, ring_size: u32, slot: u32, kv_only: u32, eps: f32, theta: f32 };
 const AttnArgs = extern struct { rows: u32, num_heads: u32, num_kv_heads: u32, ring_size: u32, slot: u32, lo_pos: u32, hi_pos: u32, scale: f32 };
 const MarkovArgs = extern struct { vlen: u32, v_lo: u32, rank: u32, step: u32, parts: u32 };
@@ -240,7 +240,7 @@ pub const Drafter = struct {
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
         const cb = m.queue.commandBuffer();
-        const enc = cb.compute(.serial);
+        var enc = cb.compute(.serial);
         const H = d.c.hidden_size;
         const kvh = d.c.kvHeads(d.world, d.rank).len();
         const kvw = kvh * d.c.head_dim;
@@ -304,7 +304,7 @@ pub const Drafter = struct {
 
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
-        var cb = m.queue.commandBuffer();
+        const cb = m.queue.commandBuffer();
         var enc = cb.compute(.serial);
         const H = d.c.hidden_size;
         const qh = d.c.qHeads(d.world, d.rank).len();
@@ -327,7 +327,7 @@ pub const Drafter = struct {
         enc.dispatchGroups(.{ .width = 1, .height = blk }, .{ .width = 256 });
         enc.barrier();
 
-        // 2. Five Qwen3 sliding-window layers (TP=2 synchronized via MTLSharedEvent)
+        // 2. Five Qwen3 sliding-window layers (TP=2 GPU-polled RDMA inside one CB)
         for (d.w.layers, 0..) |*l, li| {
             m.K.bf16Linear(enc, d.x_bf16, 0, l.q_proj, 0, d.q_bf16, 0, blk, H, qw, false);
             m.K.bf16Linear(enc, d.x_bf16, 0, l.k_proj, 0, d.k_bf16, 0, blk, H, kvw, false);
@@ -360,7 +360,7 @@ pub const Drafter = struct {
             const o_off = if (m.pair) |p| p.part().off else 0;
             m.K.bf16Linear(enc, d.attn_bf16, 0, l.o_proj, 0, o_buf, o_off, blk, qw, H, true);
             enc.barrier();
-            try d.encodeAddNorm(m.queue, &cb, &enc, m.pair, l.norms_buf, l.post_norm_off, blk, H);
+            d.encodeAddNorm(cb, &enc, m.pair, l.norms_buf, l.post_norm_off, blk, H);
             enc.barrier();
 
             m.K.bf16Linear(enc, d.x_bf16, 0, l.gate_proj, 0, d.gate_bf16, 0, blk, H, mp, false);
@@ -381,7 +381,7 @@ pub const Drafter = struct {
             enc.barrier();
             const next_buf = if (li + 1 < d.w.layers.len) d.w.layers[li + 1].norms_buf else d.w.final_norm;
             const next_off = if (li + 1 < d.w.layers.len) d.w.layers[li + 1].in_norm_off else 0;
-            try d.encodeAddNorm(m.queue, &cb, &enc, m.pair, next_buf, next_off, blk, H);
+            d.encodeAddNorm(cb, &enc, m.pair, next_buf, next_off, blk, H);
             enc.barrier();
         }
 
@@ -413,7 +413,7 @@ pub const Drafter = struct {
                 enc.setValue([4]u32{ markov_parts, @intCast(step), 0, 0 }, 4);
                 enc.dispatchGroups(.{ .width = 1 }, .{ .width = 32 });
                 enc.end();
-                const ex = try p.beginEventExchange(m.queue, &cb, 8);
+                const ex = p.encodeEventExchange(cb, 8);
                 enc = cb.compute(.serial);
                 enc.setPipeline(d.markov_pair_pick);
                 enc.setBuffer(ex.wbuf, ex.send_off, 0);
@@ -441,16 +441,16 @@ pub const Drafter = struct {
             std.log.err("ergo dspark propose failed: {s}", .{msg});
             return error.GpuFailure;
         }
-        if (m.pair) |p| if (p.failed.load(.acquire)) return error.PairLinkFailed;
+        if (m.pair) |p| if (p.gaveUp() != 0 or p.failed.load(.acquire)) return error.PairLinkFailed;
         @memcpy(out_drafts[0..n_draft], d.seq_u32.slice(u32, blk + 2)[1 .. n_draft + 1]);
     }
 
-    fn encodeAddNorm(d: *const Drafter, queue: mtl.Queue, cb: *mtl.CommandBuffer, enc_ptr: *mtl.ComputeEncoder, pair: ?*pr.Pair, norm_buf: mtl.Buffer, norm_off: usize, rows: u32, H: u32) !void {
+    fn encodeAddNorm(d: *const Drafter, cb: mtl.CommandBuffer, enc_ptr: *mtl.ComputeEncoder, pair: ?*pr.Pair, norm_buf: mtl.Buffer, norm_off: usize, rows: u32, H: u32) void {
         var enc = enc_ptr.*;
         defer enc_ptr.* = enc;
         if (pair) |p| {
             enc.end();
-            const ex = try p.beginEventExchange(queue, cb, @as(usize, rows) * H * 4);
+            const ex = p.encodeEventExchange(cb, @as(usize, rows) * H * 4);
             enc = cb.compute(.serial);
             enc.setPipeline(d.add_rmsnorm);
             enc.setBuffer(ex.wbuf, ex.send_off, 0);
@@ -458,7 +458,7 @@ pub const Drafter = struct {
             enc.setBuffer(norm_buf, norm_off, 2);
             enc.setBuffer(d.res_f32, 0, 3);
             enc.setBuffer(d.x_bf16, 0, 4);
-            enc.setValue(NormArgs{ .rows = rows, .hidden = H, .rank = d.rank, .has_pair = 1, .eps = d.c.rms_norm_eps }, 5);
+            enc.setValue(NormArgs{ .rows = rows, .hidden = H, .rank = d.rank, .has_pair = 1, .x_seq = ex.x, .eps = d.c.rms_norm_eps }, 5);
             enc.dispatchGroups(.{ .width = 1, .height = rows }, .{ .width = 256 });
         } else {
             enc.setPipeline(d.add_rmsnorm);
@@ -467,7 +467,7 @@ pub const Drafter = struct {
             enc.setBuffer(norm_buf, norm_off, 2);
             enc.setBuffer(d.res_f32, 0, 3);
             enc.setBuffer(d.x_bf16, 0, 4);
-            enc.setValue(NormArgs{ .rows = rows, .hidden = H, .rank = 0, .has_pair = 0, .eps = d.c.rms_norm_eps }, 5);
+            enc.setValue(NormArgs{ .rows = rows, .hidden = H, .rank = 0, .has_pair = 0, .x_seq = 0, .eps = d.c.rms_norm_eps }, 5);
             enc.dispatchGroups(.{ .width = 1, .height = rows }, .{ .width = 256 });
         }
     }

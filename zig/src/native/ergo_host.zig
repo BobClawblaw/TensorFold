@@ -35,7 +35,6 @@ fn readMemory(ctx: ?*anyopaque, reset_peak: bool) ?api.Memory {
 
 fn words(_: ?*anyopaque, err: anyerror) ?[]const u8 {
     return switch (err) {
-        error.GreedyOnly => "the native Ergo engine decodes greedily only: send temperature 0",
         error.FollowsPeer => "this Mac is rank 1 of the pair: send requests to rank 0",
         error.ContextFull => "the prompt and max_tokens do not fit this server's --context",
         error.NoFreeSlot => "every stream slot is busy",
@@ -76,6 +75,14 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     h.back = try ergo.backend.Backend.init(gpa, e);
     errdefer h.back.deinit();
     try ergo.residency.hold(e, io, limit);
+    if (e.pair != null and e.rank() == 1) {
+        h.follower = try std.Thread.spawn(.{ .stack_size = 16 << 20 }, followThread, .{h});
+    }
+    errdefer if (h.follower) |th| {
+        if (e.pair) |p| p.stopFollowing();
+        th.join();
+    };
+    if (e.rank() == 0 and e.hasDrafter()) try h.back.time(io);
     h.cfg = try lanes.Config.init(gpa, h.back.facts(), ergo.gpu.max_rows, ergo.gpu.max_rows - 1);
     errdefer h.cfg.deinit(gpa);
     h.wall = .{ .io = io };
@@ -89,7 +96,9 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         .context_window = @intCast(window),
         .prefill_step = ergo.gpu.prompt_rows,
         .decode_share = o.decode_share,
-        .greedy_only = true,
+        .structures = true,
+        .penalties = true,
+        .draft_sources = .{ .drafter = if (e.hasDrafter()) .{ .kind = "DSpark", .name = o.drafter_name orelse drafter_dir.? } else null },
     });
     if (e.pair) |p| h.host.health = p.healthSource(api.HealthSource);
     h.host.memory = .{ .ctx = h, .read = readMemory };
@@ -99,7 +108,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const budget: u64 = @min(@as(u64, @intFromFloat((o.prompt_cache_gib orelse 8) * (1 << 30))), limit -| used);
     if (e.rank() == 0 and budget > 0) {
         const B = ergo.backend.Backend;
-        const cache_rules: api.prompt_cache.Rules = .{ .lookahead = 0, .planned = true, .grid = ergo.gpu.prompt_rows, .min_prompt = 0, .tail = true };
+        const cache_rules: api.prompt_cache.Rules = .{ .lookahead = 0, .planned = true, .grid = 64, .min_prompt = 0, .tail = true };
         h.cache = api.prompt_cache.Store.init(gpa, .{ .ptr = &h.back, .vtable = &.{ .bytes = B.snapBytes, .save = B.snapSave, .restore = B.snapRestore, .drop = B.snapDrop } }, cache_rules, budget);
         h.host.cache = &h.cache.?;
         h.host.info_.prompt_cache = true;
@@ -109,9 +118,6 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     h.host.keepalive_target = .{ .ctx = &h.warm, .tick = mtl.keepalive.Target.tick };
     try h.host.start();
     errdefer h.host.stop();
-    if (e.pair != null and e.rank() == 1) {
-        h.follower = try std.Thread.spawn(.{ .stack_size = 16 << 20 }, followThread, .{h});
-    }
     std.log.info("Ergo ({s}{s}) loaded in {d:.1} s, {d:.1} GB on this Mac, rank {d}/{d}, context {d}, {d} streams", .{
         @tagName(e.m.c.quant),
         if (e.hasDrafter()) "+dspark" else "",
@@ -122,6 +128,13 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         window,
         streams,
     });
+    if (h.back.timed) {
+        std.log.info("ergo: calibrated window 1..8 rows: {d:.1}/{d:.1}/{d:.1}/{d:.1}/{d:.1}/{d:.1}/{d:.1}/{d:.1} ms, dspark step {d:.2} ms", .{
+            h.back.costs[0].ms, h.back.costs[1].ms, h.back.costs[2].ms, h.back.costs[3].ms,
+            h.back.costs[4].ms, h.back.costs[5].ms, h.back.costs[6].ms, h.back.costs[7].ms,
+            h.back.head_ms,
+        });
+    }
     return .{ .engine = h.engine(), .close = close, .ctx = h };
 }
 

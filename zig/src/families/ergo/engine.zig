@@ -161,7 +161,7 @@ pub const Engine = struct {
         if (e.dspark) |d| d.resetSlot(slot, 0);
     }
 
-    pub fn chunk(e: *Engine, slot: u32, at: u32, n: u32, every: bool) !?u32 {
+    pub fn chunk(e: *Engine, slot: u32, at: u32, n: u32, every: bool, gather_logits: bool) !?u32 {
         if (slot >= e.slots.len or n == 0 or n > gpu.prompt_rows) return error.InvalidChunk;
         var s = &e.slots[slot];
         if (at + n > s.prompt.items.len) return error.InvalidChunk;
@@ -177,14 +177,14 @@ pub const Engine = struct {
         const is_last = (at + n == s.prompt.items.len);
         const want = is_last or every;
         var pick: [gpu.prompt_rows]u32 = undefined;
-        try e.m.forward(s.prompt.items[at .. at + n], pos_buf[0..n], seq_buf[0..n], slot_buf[0..n], want, every, e.tapHook(), if (want) pick[0..n] else null);
+        try e.m.forward(s.prompt.items[at .. at + n], pos_buf[0..n], seq_buf[0..n], slot_buf[0..n], want, every, want and gather_logits, e.tapHook(), if (want and !gather_logits) pick[0..n] else null);
         if (e.dspark) |d| try d.absorb(&e.m, slot, at, 0, n);
         s.len = at + n;
-        if (!want) return null;
+        if (!want or gather_logits) return null;
         return if (every) pick[n - 1] else pick[0];
     }
 
-    pub fn window(e: *Engine, wins: []const Win, out: []u32) !void {
+    pub fn window(e: *Engine, wins: []const Win, out: []u32, gather_logits: bool) !void {
         var toks: [gpu.max_rows]u32 = undefined;
         var pos: [gpu.max_rows]u32 = undefined;
         var seq: [gpu.max_rows]u32 = undefined;
@@ -209,7 +209,7 @@ pub const Engine = struct {
                 total += 1;
             }
         }
-        try e.m.forward(toks[0..total], pos[0..total], seq[0..total], sl[0..total], true, true, e.tapHook(), out[0..total]);
+        try e.m.forward(toks[0..total], pos[0..total], seq[0..total], sl[0..total], true, true, gather_logits, e.tapHook(), if (gather_logits) null else out[0..total]);
     }
 
     pub fn keep(e: *Engine, slot: u32, kept: u32) !void {

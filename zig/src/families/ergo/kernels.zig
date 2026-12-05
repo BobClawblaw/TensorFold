@@ -62,6 +62,7 @@ pub const Mxfp4Args = extern struct {
 };
 pub const CombineArgs = extern struct { rows: u32, hidden: u32, top_k: u32, e_lo: u32, e_hi: u32, eps: f32 };
 pub const Exl3GroupArgs = extern struct { pairs: u32, local_count: u32, up_n: u32, dn_n: u32 };
+pub const Exl3FuseArgs = extern struct { pairs: u32, local_count: u32, inter: u32, pad: u32 = 0 };
 pub const Exl3MatArgs = extern struct { k: u32, n: u32, pad0: u32 = 0, pad1: u32 = 0 };
 
 pub const Kernels = struct {
@@ -82,7 +83,11 @@ pub const Kernels = struct {
     mxfp4_routed: mtl.Pipeline,
     combine: mtl.Pipeline,
     exl3_group: mtl.Pipeline,
+    exl3_up_relu2_down_rot: mtl.Pipeline,
     exl3_mul1_grouped: mtl.Pipeline,
+    exl3_fast10_m4: ?mtl.Pipeline,
+    exl3_fast10_m8: ?mtl.Pipeline,
+    exl3_fast10_prefill: ?mtl.Pipeline,
     exl3_pipes: exl3.Pipelines,
 
     pub fn load(device: mtl.Device) !Kernels {
@@ -128,8 +133,16 @@ pub const Kernels = struct {
         errdefer combine.deinit();
         const exl3_group = try mtl.Pipeline.init(device, moe_lib, "ergo_exl3_group", false);
         errdefer exl3_group.deinit();
+        const exl3_up_relu2_down_rot = try mtl.Pipeline.init(device, moe_lib, "ergo_exl3_up_relu2_down_rot", false);
+        errdefer exl3_up_relu2_down_rot.deinit();
         const exl3_mul1_grouped = try mtl.Pipeline.init(device, moe_lib, "ergo_exl3_mul1_grouped", false);
         errdefer exl3_mul1_grouped.deinit();
+        const exl3_fast10_m4 = mtl.Pipeline.init(device, moe_lib, "ergo_exl3_fast10_m4", false) catch null;
+        errdefer if (exl3_fast10_m4) |p| p.deinit();
+        const exl3_fast10_m8 = mtl.Pipeline.init(device, moe_lib, "ergo_exl3_fast10_m8", false) catch null;
+        errdefer if (exl3_fast10_m8) |p| p.deinit();
+        const exl3_fast10_prefill = mtl.Pipeline.init(device, moe_lib, "ergo_exl3_fast10_prefill", false) catch null;
+        errdefer if (exl3_fast10_prefill) |p| p.deinit();
 
         var exl3_pipes = try exl3.Pipelines.load(device);
         errdefer exl3_pipes.deinit();
@@ -152,7 +165,11 @@ pub const Kernels = struct {
             .mxfp4_routed = mxfp4_routed,
             .combine = combine,
             .exl3_group = exl3_group,
+            .exl3_up_relu2_down_rot = exl3_up_relu2_down_rot,
             .exl3_mul1_grouped = exl3_mul1_grouped,
+            .exl3_fast10_m4 = exl3_fast10_m4,
+            .exl3_fast10_m8 = exl3_fast10_m8,
+            .exl3_fast10_prefill = exl3_fast10_prefill,
             .exl3_pipes = exl3_pipes,
         };
     }
@@ -175,8 +192,21 @@ pub const Kernels = struct {
         k.mxfp4_routed.deinit();
         k.combine.deinit();
         k.exl3_group.deinit();
+        k.exl3_up_relu2_down_rot.deinit();
         k.exl3_mul1_grouped.deinit();
+        if (k.exl3_fast10_m4) |p| p.deinit();
+        if (k.exl3_fast10_m8) |p| p.deinit();
+        if (k.exl3_fast10_prefill) |p| p.deinit();
         k.exl3_pipes.deinit();
+    }
+
+    pub fn selectExl3Pipe(k: *const Kernels, fast10: bool, rows: u32) mtl.Pipeline {
+        if (fast10) {
+            if (rows <= 4) if (k.exl3_fast10_m4) |p| return p;
+            if (rows <= 8) if (k.exl3_fast10_m8) |p| return p;
+            if (k.exl3_fast10_prefill) |p| return p;
+        }
+        return k.exl3_mul1_grouped;
     }
 
     pub fn bf16Linear(
@@ -246,7 +276,7 @@ pub const Kernels = struct {
             .has_shared = @intFromBool(has_shared),
             .has_next_norm = @intFromBool(has_next),
             .rank = ex.rank,
-            .x_seq = @truncate(ex.x),
+            .x_seq = ex.x,
             .eps = eps,
         }, 8);
         e.dispatchGroups(.{ .width = 1, .height = rows }, .{ .width = 1024 });

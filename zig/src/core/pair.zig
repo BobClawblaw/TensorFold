@@ -186,44 +186,28 @@ pub const Pair = struct {
 
     /// Buffer offsets for a custom GPU-fused RDMA exchange (such as Ergo's spherical residual).
     pub const Exchange = struct {
-        x: u64,
+        x: u32,
         wbuf: mtl.Buffer,
         send_off: usize,
         recv_off: usize,
+        sync_off: usize,
+        flag_off: usize,
         rank: u32,
     };
 
-    /// Commit producer CB, wait for completion, exchange over RDMA, and gate a fresh consumer CB via SharedEvent.
-    pub fn beginEventExchange(p: *Pair, q: mtl.Queue, cb: *mtl.CommandBuffer, bytes: usize) !Exchange {
-        raise();
-        cb.commit();
-        var spins: usize = 0;
-        while (spins < 8192) : (spins += 1) {
-            const st = cb.status();
-            if (st == .completed or st == .@"error") break;
-            std.atomic.spinLoopHint();
-        }
-        cb.wait();
-        if (cb.failure()) |msg| {
-            std.log.err("pair rank {d}: GPU failure before exchange {d}: {s}", .{ p.rank, p.x + 1, msg });
-            return error.GpuFailure;
-        }
-        p.x += 1;
-        const x = p.x;
-        p.ep.writeSignalFrom(p.peer, p.l.send(x), p.l.recv(x), bytes, p.l.flags() + FLAG, x) catch |err| {
-            std.log.err("pair rank {d}: exchange {d} failed: {s}", .{ p.rank, x, @errorName(err) });
-            failure.note(p, err);
-            return err;
-        };
-        try p.reach(p.l.flags() + FLAG, x, .deadline);
-        if (p.land_ev) |ev| ev.set(x);
-        cb.* = q.commandBuffer();
-        if (p.land_ev) |ev| cb.waitFor(ev, x);
+    /// Encode an in-CB SharedEvent RDMA exchange of `bytes` from `part()` (hardware cache-coherent on M5 Ultra).
+    pub fn encodeEventExchange(p: *Pair, cb: mtl.CommandBuffer, bytes: usize) Exchange {
+        const x = p.queue(bytes);
+        const x64 = p.x;
+        if (p.post_ev) |ev| cb.signal(ev, x64);
+        if (p.land_ev) |ev| cb.waitFor(ev, x64);
         return .{
             .x = x,
             .wbuf = p.wbuf,
-            .send_off = p.l.send(x),
-            .recv_off = p.l.recv(x),
+            .send_off = p.l.send(x64),
+            .recv_off = p.l.recv(x64),
+            .sync_off = p.l.sync(),
+            .flag_off = p.l.flags() + FLAG,
             .rank = p.rank,
         };
     }
@@ -377,6 +361,14 @@ pub const Pair = struct {
                     std.log.err("pair rank {d}: beat {d} failed: {s}", .{ p.rank, p.beats, @errorName(err) });
                     failure.note(p, err);
                 };
+            }
+            if (p.failed.load(.acquire)) {
+                const target = @max(next_x64, p.x);
+                if (target > landed) {
+                    landed = target;
+                    @atomicStore(u64, p.word64(p.l.flags() + FLAG), landed, .release);
+                    if (p.land_ev) |ev| ev.set(landed);
+                }
             }
             const posted = @atomicLoad(u32, p.word32(p.l.sync()), .acquire);
             const ev_posted = if (p.post_ev) |ev| ev.value() >= next_x64 else false;

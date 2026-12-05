@@ -20,6 +20,7 @@ pub const Exl3Moe = struct {
     local_count: u32,
     e_lo: u32,
     e_hi: u32,
+    fast10: bool = false,
 
     pub fn upExperts(m: *const Exl3Moe, c: *const cfg.Config) exl3.Experts {
         return .{ .descriptors = .{ .buffer = m.up_desc }, .count = m.local_count, .k = c.hidden_size, .n = c.moe_intermediate_size };
@@ -315,10 +316,11 @@ fn loadExl3Moe(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.ShardRe
         .local_count = ep.len(),
         .e_lo = ep.lo,
         .e_hi = ep.hi,
+        .fast10 = up.fast10 and dn.fast10,
     };
 }
 
-fn loadExl3Group(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.ShardReader, prefix: []const u8, li: usize, proj: []const u8, k: usize, n: usize, ep: cfg.Part) !struct { buf: mtl.Buffer, desc: mtl.Buffer } {
+fn loadExl3Group(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.ShardReader, prefix: []const u8, li: usize, proj: []const u8, k: usize, n: usize, ep: cfg.Part) !struct { buf: mtl.Buffer, desc: mtl.Buffer, fast10: bool } {
     var kbuf: [224]u8 = undefined;
     const kt = k / 16;
     const nt = n / 16;
@@ -344,6 +346,7 @@ fn loadExl3Group(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.Shard
     defer gpa.free(raw_tmp);
 
     var off: usize = 0;
+    var all_fast10 = true;
     for (ep.lo..ep.hi, 0..) |e, idx| {
         const t_loc = try ck.get(try std.fmt.bufPrint(&kbuf, "{s}layers.{d}.feed_forward.{s}.{d}.trellis", .{ prefix, li, proj, e }));
         const cb: exl3.format.Codebook = if (ck.getOptional(try std.fmt.bufPrint(&kbuf, "{s}layers.{d}.feed_forward.{s}.{d}.mul1", .{ prefix, li, proj, e })) != null)
@@ -354,6 +357,7 @@ fn loadExl3Group(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.Shard
             .inst3;
         const halves: u16 = @intCast(t_loc.shape[2] / 8);
         const strip_pair = halves == 10 and cb == .mul1 and (nt & 1) == 0;
+        if (!strip_pair) all_fast10 = false;
 
         off = align64(off);
         const t_off = off;
@@ -398,7 +402,7 @@ fn loadExl3Group(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.Shard
             descs[idx].tile_n_stride = @as(u64, kt) * 320;
         }
     }
-    return .{ .buf = buf, .desc = desc_buf };
+    return .{ .buf = buf, .desc = desc_buf, .fast10 = all_fast10 };
 }
 
 fn loadMxfp4Moe(device: mtl.Device, ck: *const sr.ShardReader, c: *const cfg.Config, prefix: []const u8, li: usize, ep: cfg.Part) !Mxfp4Moe {

@@ -1,6 +1,7 @@
 //! Amazon-FMR/Ergo behind TensorFold's lane scheduler (single-Mac and 2-Mac TB5 RDMA pair).
 const std = @import("std");
 const lanes = @import("lanes");
+const dr = @import("draw.zig");
 const eng = @import("engine.zig");
 const fl = @import("follow.zig");
 const gpu = @import("gpu.zig");
@@ -10,15 +11,16 @@ const Stream = lanes.Stream;
 const R = gpu.max_rows;
 
 const RING = 1024;
-const ergo_window_costs = [_]lanes.config.Cost{
-    .{ .width = 1, .ms = 93.0 },
-    .{ .width = 2, .ms = 110.0 },
-    .{ .width = 3, .ms = 126.0 },
-    .{ .width = 4, .ms = 142.0 },
-    .{ .width = 5, .ms = 160.0 },
-    .{ .width = 6, .ms = 178.0 },
-    .{ .width = 7, .ms = 197.0 },
-    .{ .width = 8, .ms = 216.0 },
+const CAL_MAX = 8;
+const ergo_window_costs = [CAL_MAX]lanes.config.Cost{
+    .{ .width = 1, .ms = 60.0 },
+    .{ .width = 2, .ms = 68.0 },
+    .{ .width = 3, .ms = 76.0 },
+    .{ .width = 4, .ms = 84.0 },
+    .{ .width = 5, .ms = 94.0 },
+    .{ .width = 6, .ms = 104.0 },
+    .{ .width = 7, .ms = 114.0 },
+    .{ .width = 8, .ms = 124.0 },
 };
 const ergo_draft_prior = [_]f64{ 0.78, 0.68, 0.58, 0.50, 0.42, 0.35, 0.28 };
 
@@ -29,30 +31,50 @@ pub const Backend = struct {
     ring: [RING]u32 = undefined,
     puts: u64 = 0,
     first: []u32,
+    first_from_logits: []bool,
+    drawer: dr.Drawer,
+    costs: [CAL_MAX]lanes.config.Cost = ergo_window_costs,
+    head_ms: f64 = 1.5,
+    timed: bool = false,
     next_snap: u32 = 1,
     wins: std.ArrayList(eng.Win) = .empty,
     reqs: std.ArrayList(eng.Draft) = .empty,
     toks: std.ArrayList(u32) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, e: *eng.Engine) !Backend {
-        return .{ .gpa = gpa, .e = e, .first = try gpa.alloc(u32, e.slots.len) };
+        const first = try gpa.alloc(u32, e.slots.len);
+        errdefer gpa.free(first);
+        const first_from_logits = try gpa.alloc(bool, e.slots.len);
+        @memset(first_from_logits, false);
+        return .{
+            .gpa = gpa,
+            .e = e,
+            .first = first,
+            .first_from_logits = first_from_logits,
+            .drawer = dr.Drawer.init(gpa, e.m.c.vocab_size, e.slots.len),
+        };
     }
 
     pub fn deinit(b: *Backend) void {
+        b.drawer.deinit();
         b.by.deinit(b.gpa);
         b.wins.deinit(b.gpa);
         b.reqs.deinit(b.gpa);
         b.toks.deinit(b.gpa);
+        b.gpa.free(b.first_from_logits);
         b.gpa.free(b.first);
     }
 
     pub fn backend(b: *Backend) be.Backend {
         return .{
             .keep_full_lone = true,
+            .penalties = true,
             .ptr = b,
             .vtable = &.{
                 .prefill = prefill,
                 .first = firstFn,
+                .first_masked = firstMaskedFn,
+                .held = heldFn,
                 .queue = queue,
                 .read = read,
                 .verify = verify,
@@ -76,14 +98,59 @@ pub const Backend = struct {
             .plain_guard = true,
             .drafts = b.e.draftDepth(),
             .draft_prior = if (has) &ergo_draft_prior else &.{},
-            .window_costs = if (has) &ergo_window_costs else &.{},
-            .mtp_step_ms = if (has) 1.5 else 0,
+            .window_costs = if (has) &b.costs else &.{},
+            .mtp_step_ms = if (has) b.head_ms else 0,
             .streams_exact = true,
             .hidden_rows = false,
             .batch_rows = R,
             .max_streams = @intCast(b.e.slots.len),
             .draft_streams = false,
         };
+    }
+
+    /// Rank 0 at load: measure 1..8-row verify windows and DSpark draft latency on a scratch stream.
+    pub fn time(b: *Backend, io: std.Io) !void {
+        const e = b.e;
+        if (!e.hasDrafter()) return;
+        var prompt: [32]u32 = undefined;
+        for (&prompt, 0..) |*t, i| t.* = @intCast(1000 + 7 * i);
+        try fl.begin(e, 0, &prompt);
+        const first_tok = (try fl.chunk(e, 0, 0, prompt.len, false, false)) orelse 1000;
+        var toks: [CAL_MAX]u32 = @splat(first_tok);
+        var picks: [R]u32 = undefined;
+        // One warmup window before timing.
+        try fl.window(e, &.{.{ .slot = 0, .tokens = toks[0..1] }}, &picks, false);
+        try fl.keep(e, 0, 1);
+        for (0..CAL_MAX) |w| {
+            var best: f64 = std.math.inf(f64);
+            for (0..2) |_| {
+                const t0 = std.Io.Clock.awake.now(io);
+                try fl.window(e, &.{.{ .slot = 0, .tokens = toks[0 .. w + 1] }}, &picks, false);
+                best = @min(best, ms(io, t0));
+                try fl.keep(e, 0, 1);
+            }
+            b.costs[w] = .{ .width = @intCast(w + 1), .ms = best };
+        }
+        const depth = e.draftDepth();
+        if (depth > 1) {
+            var one: f64 = std.math.inf(f64);
+            var full: f64 = std.math.inf(f64);
+            for (0..2) |_| {
+                var t0 = std.Io.Clock.awake.now(io);
+                try fl.draft(e, &.{.{ .slot = 0, .prompt = false, .follow = toks[0..1], .depth = 1 }});
+                one = @min(one, ms(io, t0));
+                t0 = std.Io.Clock.awake.now(io);
+                try fl.draft(e, &.{.{ .slot = 0, .prompt = false, .follow = toks[0..1], .depth = depth }});
+                full = @min(full, ms(io, t0));
+            }
+            b.head_ms = @max(0.1, (full - one) / @as(f64, @floatFromInt(depth - 1)));
+        }
+        fl.release(e, 0);
+        b.timed = true;
+    }
+
+    fn ms(io: std.Io, t0: std.Io.Timestamp) f64 {
+        return @as(f64, @floatFromInt(t0.durationTo(std.Io.Clock.awake.now(io)).nanoseconds)) / 1e6;
     }
 
     fn self(ptr: *anyopaque) *Backend {
@@ -110,7 +177,6 @@ pub const Backend = struct {
         const b = self(ptr);
         const e = b.e;
         if (e.rank() != 0) return error.FollowsPeer;
-        if (s.sampling) |p| if (p.temperature > 0) return error.GreedyOnly;
         const prompt = s.prompt();
         if (prompt.len == 0) return error.EmptyPrompt;
         if (prompt.len + s.max_new + R + 1 > e.context) return error.ContextFull;
@@ -128,6 +194,8 @@ pub const Backend = struct {
                 s.cached = at;
             } else s.reuse_failed = true;
         }
+        const need_logits = dr.needsLogits(s);
+        b.first_from_logits[i] = false;
         var next: usize = 0;
         var mark: usize = 0;
         while (at < prompt.len) {
@@ -137,7 +205,17 @@ pub const Backend = struct {
             var end: u32 = if (next < s.chunks.len) s.chunks[next] else @intCast(prompt.len);
             if (mark < s.reuse.marks.len) end = @min(end, s.reuse.marks[mark]);
             const n = @min(end - at, gpu.prompt_rows);
-            if (try fl.chunk(e, i, at, n, false)) |t| b.first[i] = t;
+            const is_last = (at + n == prompt.len);
+            const gather = is_last and need_logits;
+            const maybe_tok = try fl.chunk(e, i, at, n, false, gather);
+            if (is_last) {
+                if (gather) {
+                    try b.drawer.saveFirst(i, &e.m);
+                    b.first_from_logits[i] = true;
+                } else if (maybe_tok) |t| {
+                    b.first[i] = t;
+                }
+            }
             lanes.prefill_widths.completed(b.gpa, s, n);
             at += n;
             s.fill_at.store(at, .monotonic);
@@ -170,7 +248,26 @@ pub const Backend = struct {
         const b = self(ptr);
         const i = try b.slotOf(s);
         if (position != b.e.cacheLen(i)) return error.PositionMismatch;
+        if (b.first_from_logits[i]) {
+            const tok = try b.drawer.drawFirst(i, s, position, &.{});
+            return b.put(tok);
+        }
         return b.put(b.first[i]);
+    }
+
+    fn firstMaskedFn(ptr: *anyopaque, s: *Stream, position: u64, mask: []const u32) anyerror!u64 {
+        const b = self(ptr);
+        const i = try b.slotOf(s);
+        if (position != b.e.cacheLen(i)) return error.PositionMismatch;
+        const tok = try b.drawer.drawFirst(i, s, position, mask);
+        return b.put(tok);
+    }
+
+    fn heldFn(ptr: *anyopaque, s: *Stream, out: []u32) anyerror!void {
+        const b = self(ptr);
+        const h = b.e.held(try b.slotOf(s));
+        if (out.len > h.len) return error.WindowOutOfStep;
+        @memcpy(out, h[0..out.len]);
     }
 
     fn queue(_: *anyopaque, _: *Stream, _: be.Feed, _: u64) anyerror!u64 {
@@ -189,11 +286,15 @@ pub const Backend = struct {
         b.wins.clearRetainingCapacity();
         b.toks.clearRetainingCapacity();
         var total: usize = 0;
+        var need_logits = false;
+        var any_penalties = false;
         for (windows) |w| {
-            if (w.parents != null or w.early or w.masks.len > 0) return error.TreeWindowsUnsupported;
+            if (w.parents != null or w.early) return error.TreeWindowsUnsupported;
             const i = try b.slotOf(w.stream);
             if (w.held > e.held(i).len) return error.WindowOutOfStep;
             for (w.positions, 0..) |p, r| if (p != e.cacheLen(i) + r + 1) return error.PositionMismatch;
+            if (dr.needsLogits(w.stream) or w.masks.len > 0) need_logits = true;
+            if (w.stream.penalties.active()) any_penalties = true;
             total += w.rows();
         }
         if (total > R) return error.WindowOutOfStep;
@@ -206,13 +307,31 @@ pub const Backend = struct {
             b.toks.appendSliceAssumeCapacity(w.tokens);
             try b.wins.append(b.gpa, .{ .slot = i, .tokens = b.toks.items[at..] });
         }
+        if (any_penalties) {
+            b.drawer.penalties.clear();
+            var row_at: usize = 0;
+            for (windows, b.wins.items) |w, win| {
+                try b.drawer.penalties.stageWindow(b.gpa, w, win.tokens[1..], row_at);
+                row_at += w.rows();
+            }
+        }
         var picks: [R]u32 = undefined;
-        try fl.window(e, b.wins.items, &picks);
+        try fl.window(e, b.wins.items, &picks, need_logits);
         var row: usize = 0;
         for (windows, out, b.wins.items) |w, o, win| {
-            @memcpy(o.sampled, picks[row..][0..w.rows()]);
+            const w_rows = w.rows();
+            if (need_logits) {
+                const mw = if (w.masks.len > 0) w.masks.len / w_rows else 0;
+                const pen = w.stream.penalties.active();
+                for (0..w_rows) |r| {
+                    const mask = if (mw > 0) w.masks[r * mw ..][0..mw] else &.{};
+                    o.sampled[r] = try b.drawer.drawModelRow(&e.m, row + r, w.stream, w.positions[r], mask, pen);
+                }
+            } else {
+                @memcpy(o.sampled, picks[row..][0..w_rows]);
+            }
             @memcpy(o.drafts, win.tokens[1..]);
-            row += w.rows();
+            row += w_rows;
         }
     }
 

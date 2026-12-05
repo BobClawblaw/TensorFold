@@ -3,6 +3,10 @@
 #include <metal_simdgroup_matrix>
 using namespace metal;
 
+inline float ergo_fma4(float4 a, float4 b, float acc) {
+  return fma(a.x, b.x, fma(a.y, b.y, fma(a.z, b.z, fma(a.w, b.w, acc))));
+}
+
 inline float ergo_tg_sum(float v, threadgroup float* scratch, ushort sg, ushort lane) {
   v = simd_sum(v);
   if (lane == 0) scratch[sg] = v;
@@ -210,10 +214,8 @@ kernel void ergo_flash_attn(const device bfloat* q_in [[buffer(0)]], const devic
   }
   float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
   device bfloat* dst = out + (ulong(row) * a.num_heads + head) * D;
-  dst[lane] = bfloat(o0 * inv_l);
-  dst[32 + lane] = bfloat(o1 * inv_l);
-  dst[64 + lane] = bfloat(o2 * inv_l);
-  dst[96 + lane] = bfloat(o3 * inv_l);
+  dst[lane] = bfloat(o0 * inv_l); dst[32 + lane] = bfloat(o1 * inv_l);
+  dst[64 + lane] = bfloat(o2 * inv_l); dst[96 + lane] = bfloat(o3 * inv_l);
 }
 
 struct ErgoLinearArgs {
@@ -233,59 +235,31 @@ kernel void ergo_bf16_linear(const device bfloat* x [[buffer(0)]], const device 
   const uint k4 = a.k >> 2;
   float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
   float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-  const ulong s1 = (rows > 1u) ? ulong(k4) : 0ul;
-  const ulong s2 = (rows > 2u) ? ulong(2u * k4) : 0ul;
-  const ulong s3 = (rows > 3u) ? ulong(3u * k4) : 0ul;
-  const ulong s4 = (rows > 4u) ? ulong(4u * k4) : 0ul;
-  const ulong s5 = (rows > 5u) ? ulong(5u * k4) : 0ul;
-  const ulong s6 = (rows > 6u) ? ulong(6u * k4) : 0ul;
+  const ulong s1 = (rows > 1u) ? ulong(k4) : 0ul, s2 = (rows > 2u) ? ulong(2u * k4) : 0ul;
+  const ulong s3 = (rows > 3u) ? ulong(3u * k4) : 0ul, s4 = (rows > 4u) ? ulong(4u * k4) : 0ul;
+  const ulong s5 = (rows > 5u) ? ulong(5u * k4) : 0ul, s6 = (rows > 6u) ? ulong(6u * k4) : 0ul;
   const ulong s7 = (rows > 7u) ? ulong(7u * k4) : 0ul;
   if (rows == 1u) {
-    for (uint i = lane; i < k4; i += 32u) {
-      float4 wv = float4(wp[i]), xv = float4(x4[i]);
-      a0 = fma(xv.x, wv.x, fma(xv.y, wv.y, fma(xv.z, wv.z, fma(xv.w, wv.w, a0))));
-    }
+    for (uint i = lane; i < k4; i += 32u) a0 = ergo_fma4(float4(x4[i]), float4(wp[i]), a0);
   } else if (rows <= 4u) {
     for (uint i = lane; i < k4; i += 32u) {
       float4 wv = float4(wp[i]);
-      float4 x0 = float4(x4[i]);
-      a0 = fma(x0.x, wv.x, fma(x0.y, wv.y, fma(x0.z, wv.z, fma(x0.w, wv.w, a0))));
-      float4 x1 = float4(x4[s1 + i]);
-      a1 = fma(x1.x, wv.x, fma(x1.y, wv.y, fma(x1.z, wv.z, fma(x1.w, wv.w, a1))));
-      if (rows > 2u) {
-        float4 x2 = float4(x4[s2 + i]);
-        a2 = fma(x2.x, wv.x, fma(x2.y, wv.y, fma(x2.z, wv.z, fma(x2.w, wv.w, a2))));
-      }
-      if (rows > 3u) {
-        float4 x3 = float4(x4[s3 + i]);
-        a3 = fma(x3.x, wv.x, fma(x3.y, wv.y, fma(x3.z, wv.z, fma(x3.w, wv.w, a3))));
-      }
+      a0 = ergo_fma4(float4(x4[i]), wv, a0);
+      a1 = ergo_fma4(float4(x4[s1 + i]), wv, a1);
+      if (rows > 2u) a2 = ergo_fma4(float4(x4[s2 + i]), wv, a2);
+      if (rows > 3u) a3 = ergo_fma4(float4(x4[s3 + i]), wv, a3);
     }
   } else {
     for (uint i = lane; i < k4; i += 32u) {
       float4 wv = float4(wp[i]);
-      float4 x0 = float4(x4[i]);
-      a0 = fma(x0.x, wv.x, fma(x0.y, wv.y, fma(x0.z, wv.z, fma(x0.w, wv.w, a0))));
-      float4 x1 = float4(x4[s1 + i]);
-      a1 = fma(x1.x, wv.x, fma(x1.y, wv.y, fma(x1.z, wv.z, fma(x1.w, wv.w, a1))));
-      float4 x2 = float4(x4[s2 + i]);
-      a2 = fma(x2.x, wv.x, fma(x2.y, wv.y, fma(x2.z, wv.z, fma(x2.w, wv.w, a2))));
-      float4 x3 = float4(x4[s3 + i]);
-      a3 = fma(x3.x, wv.x, fma(x3.y, wv.y, fma(x3.z, wv.z, fma(x3.w, wv.w, a3))));
-      float4 x4v = float4(x4[s4 + i]);
-      a4 = fma(x4v.x, wv.x, fma(x4v.y, wv.y, fma(x4v.z, wv.z, fma(x4v.w, wv.w, a4))));
-      if (rows > 5u) {
-        float4 x5 = float4(x4[s5 + i]);
-        a5 = fma(x5.x, wv.x, fma(x5.y, wv.y, fma(x5.z, wv.z, fma(x5.w, wv.w, a5))));
-      }
-      if (rows > 6u) {
-        float4 x6 = float4(x4[s6 + i]);
-        a6 = fma(x6.x, wv.x, fma(x6.y, wv.y, fma(x6.z, wv.z, fma(x6.w, wv.w, a6))));
-      }
-      if (rows > 7u) {
-        float4 x7 = float4(x4[s7 + i]);
-        a7 = fma(x7.x, wv.x, fma(x7.y, wv.y, fma(x7.z, wv.z, fma(x7.w, wv.w, a7))));
-      }
+      a0 = ergo_fma4(float4(x4[i]), wv, a0);
+      a1 = ergo_fma4(float4(x4[s1 + i]), wv, a1);
+      a2 = ergo_fma4(float4(x4[s2 + i]), wv, a2);
+      a3 = ergo_fma4(float4(x4[s3 + i]), wv, a3);
+      a4 = ergo_fma4(float4(x4[s4 + i]), wv, a4);
+      if (rows > 5u) a5 = ergo_fma4(float4(x4[s5 + i]), wv, a5);
+      if (rows > 6u) a6 = ergo_fma4(float4(x4[s6 + i]), wv, a6);
+      if (rows > 7u) a7 = ergo_fma4(float4(x4[s7 + i]), wv, a7);
     }
   }
   auto store = [&](uint r, float v) {
@@ -297,12 +271,8 @@ kernel void ergo_bf16_linear(const device bfloat* x [[buffer(0)]], const device 
     }
   };
   store(0u, a0);
-  if (rows > 1u) store(1u, a1);
-  if (rows > 2u) store(2u, a2);
-  if (rows > 3u) store(3u, a3);
-  if (rows > 4u) store(4u, a4);
-  if (rows > 5u) store(5u, a5);
-  if (rows > 6u) store(6u, a6);
+  if (rows > 1u) store(1u, a1); if (rows > 2u) store(2u, a2); if (rows > 3u) store(3u, a3);
+  if (rows > 4u) store(4u, a4); if (rows > 5u) store(5u, a5); if (rows > 6u) store(6u, a6);
   if (rows > 7u) store(7u, a7);
 }
 
@@ -410,10 +380,7 @@ kernel void ergo_residual_norm_single(const device float* branch_f32 [[buffer(0)
     uint i = tid + j * 1024u;
     if (i < h4) {
       bv[j] = float4(bfloat4(b4[off4 + i]));
-      if (a.has_shared != 0) {
-        sv[j] = float4(bfloat4(s4[off4 + i]));
-        sq_s = fma(sv[j].x, sv[j].x, fma(sv[j].y, sv[j].y, fma(sv[j].z, sv[j].z, fma(sv[j].w, sv[j].w, sq_s))));
-      }
+      if (a.has_shared != 0) { sv[j] = float4(bfloat4(s4[off4 + i])); sq_s = ergo_fma4(sv[j], sv[j], sq_s); }
     }
   }
   float inv_s = (a.has_shared != 0) ? rsqrt(ergo_tg_sum32(sq_s, sh, sg, lane) / float(H) + a.eps) : 0.0f;
@@ -422,7 +389,7 @@ kernel void ergo_residual_norm_single(const device float* branch_f32 [[buffer(0)
     uint i = tid + j * 1024u;
     if (i < h4) {
       if (a.has_shared != 0) bv[j] = float4(bfloat4(bv[j] + float4(bfloat4(sv[j] * inv_s * ss4[i]))));
-      sq_b = fma(bv[j].x, bv[j].x, fma(bv[j].y, bv[j].y, fma(bv[j].z, bv[j].z, fma(bv[j].w, bv[j].w, sq_b))));
+      sq_b = ergo_fma4(bv[j], bv[j], sq_b);
     }
   }
   float inv_b = rsqrt(ergo_tg_sum32(sq_b, sh, sg, lane) / float(H) + a.eps);
@@ -435,7 +402,7 @@ kernel void ergo_residual_norm_single(const device float* branch_f32 [[buffer(0)
       float2 c0 = ergo_spherical2(s.x), c1 = ergo_spherical2(s.y), c2 = ergo_spherical2(s.z), c3 = ergo_spherical2(s.w);
       rn[j] = fma(float4(c0.x, c1.x, c2.x, c3.x), bv[j] * inv_b * pw4[i], float4(c0.y, c1.y, c2.y, c3.y) * res4[off4 + i]);
       res4[off4 + i] = rn[j];
-      sq_r = fma(rn[j].x, rn[j].x, fma(rn[j].y, rn[j].y, fma(rn[j].z, rn[j].z, fma(rn[j].w, rn[j].w, sq_r))));
+      sq_r = ergo_fma4(rn[j], rn[j], sq_r);
     }
   }
   if (a.has_next_norm != 0) {
@@ -481,7 +448,7 @@ kernel void ergo_pair_residual_norm(const device float* mine [[buffer(0)]], cons
       if (a.has_shared != 0) {
         float4 smv = m4[sh4 + at], spv = p4[sh4 + at];
         sv[j] = float4(bfloat4(a.rank == 0 ? (smv + spv) : (spv + smv)));
-        sq_s = fma(sv[j].x, sv[j].x, fma(sv[j].y, sv[j].y, fma(sv[j].z, sv[j].z, fma(sv[j].w, sv[j].w, sq_s))));
+        sq_s = ergo_fma4(sv[j], sv[j], sq_s);
       }
     }
   }
@@ -491,7 +458,7 @@ kernel void ergo_pair_residual_norm(const device float* mine [[buffer(0)]], cons
     uint i = tid + j * 1024u;
     if (i < h4) {
       if (a.has_shared != 0) bv[j] = float4(bfloat4(bv[j] + float4(bfloat4(sv[j] * inv_s * ss4[i]))));
-      sq_b = fma(bv[j].x, bv[j].x, fma(bv[j].y, bv[j].y, fma(bv[j].z, bv[j].z, fma(bv[j].w, bv[j].w, sq_b))));
+      sq_b = ergo_fma4(bv[j], bv[j], sq_b);
     }
   }
   float inv_b = rsqrt(ergo_tg_sum32(sq_b, sh, sg, lane) / float(H) + a.eps);
@@ -504,7 +471,7 @@ kernel void ergo_pair_residual_norm(const device float* mine [[buffer(0)]], cons
       float2 c0 = ergo_spherical2(s.x), c1 = ergo_spherical2(s.y), c2 = ergo_spherical2(s.z), c3 = ergo_spherical2(s.w);
       rn[j] = fma(float4(c0.x, c1.x, c2.x, c3.x), bv[j] * inv_b * pw4[i], float4(c0.y, c1.y, c2.y, c3.y) * res4[off4 + i]);
       res4[off4 + i] = rn[j];
-      sq_r = fma(rn[j].x, rn[j].x, fma(rn[j].y, rn[j].y, fma(rn[j].z, rn[j].z, fma(rn[j].w, rn[j].w, sq_r))));
+      sq_r = ergo_fma4(rn[j], rn[j], sq_r);
     }
   }
   if (a.has_next_norm != 0) {
@@ -584,14 +551,14 @@ kernel void ergo_pair_argmax(const device float* logits [[buffer(0)]], constant 
   if (lane == 0) { out[2 * r] = as_type<uint>(best); out[2 * r + 1] = at; }
 }
 
-// Merge local and peer shard argmax pairs after MTLSharedEvent sync; lower global id wins ties.
+// Merge local and peer shard argmax pairs after in-CB SharedEvent sync; lower global id wins ties.
 kernel void ergo_pair_pick(const device uint* mine [[buffer(0)]], const device uint* peer [[buffer(1)]],
                            constant uint& rows [[buffer(2)]], device uint* picks [[buffer(3)]],
                            uint tid [[thread_position_in_grid]]) {
   if (tid >= rows) return;
-  float vm = as_type<float>(mine[2 * tid]);
-  uint am = mine[2 * tid + 1];
-  float vp = as_type<float>(peer[2 * tid]);
-  uint ap = peer[2 * tid + 1];
+  float vm = as_type<float>(mine[2u * tid]);
+  uint am = mine[2u * tid + 1u];
+  float vp = as_type<float>(peer[2u * tid]);
+  uint ap = peer[2u * tid + 1u];
   picks[tid] = (vp > vm || (vp == vm && ap < am)) ? ap : am;
 }

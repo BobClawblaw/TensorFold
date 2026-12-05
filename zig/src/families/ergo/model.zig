@@ -29,6 +29,7 @@ pub const Model = struct {
     world: u32,
     rank: u32,
     bytes: u64 = 0,
+    last_peer_logits_off: usize = 0,
 
     pub fn load(
         gpa: std.mem.Allocator,
@@ -106,7 +107,19 @@ pub const Model = struct {
         m.queue.deinit();
     }
 
-    /// Execute one forward step over `rows` tokens; writes greedy next token IDs into `picks_out` if `want_logits`.
+    /// Copy full-vocab FP32 logits for `row` after a `gather_logits=true` forward call (Rank 0 or single-Mac).
+    pub fn copyLogitRow(m: *const Model, row: usize, dst: []f32) void {
+        const v0: usize = m.vocab.vocab_part.len();
+        const local: [*]const f32 = @ptrCast(@alignCast(m.scratch.logits_f32.contents()));
+        @memcpy(dst[0..v0], local[row * v0 ..][0..v0]);
+        if (m.pair) |p| {
+            const v1: usize = m.c.vocabRange(m.world, 1).len();
+            const peer: [*]const f32 = @ptrCast(@alignCast(p.win.ptr + m.last_peer_logits_off));
+            @memcpy(dst[v0..][0..v1], peer[row * v1 ..][0..v1]);
+        }
+    }
+
+    /// Execute one forward step over `rows` tokens; writes greedy picks or gathers full FP32 logits if `gather_logits`.
     pub fn forward(
         m: *Model,
         tokens: []const u32,
@@ -115,6 +128,7 @@ pub const Model = struct {
         slots: []const u32,
         want_logits: bool,
         all_row_logits: bool,
+        gather_logits: bool,
         taps: ?TapHook,
         picks_out: ?[]u32,
     ) !void {
@@ -148,16 +162,17 @@ pub const Model = struct {
         enc.barrier();
 
         // 2. All 64 layers (plus optional DSpark residual taps after layers [1, 16, 31, 46, 61])
+        const cb_stride: usize = 8;
         for (0..m.layers.len) |li| {
             const has_next = (li + 1 < m.layers.len) or want_logits;
             const next_buf = if (li + 1 < m.layers.len) m.layers[li + 1].norms_buf else m.vocab.final_norm;
             const next_off = if (li + 1 < m.layers.len) m.layers[li + 1].attn_norm_off else 0;
-            try ly.encode(m.queue, &cb, &enc, &m.K, &m.c, &m.layers[li], next_buf, next_off, has_next, &m.kv, &m.scratch, m.pair, m.world, m.rank, rows);
+            try ly.encode(cb, &enc, &m.K, &m.c, &m.layers[li], next_buf, next_off, has_next, &m.kv, &m.scratch, m.pair, m.world, m.rank, rows);
             if (taps) |th| {
                 th.encode(th.ctx, enc, li, m.scratch.res_f32, m.scratch.taps_bf16, rows);
                 enc.barrier();
             }
-            if (m.pair == null and rows > 8 and (li + 1) % 8 == 0 and li + 1 < m.layers.len) {
+            if ((li + 1) % cb_stride == 0 and li + 1 < m.layers.len) {
                 enc.end();
                 cb.commit();
                 cb = m.queue.commandBuffer();
@@ -165,14 +180,27 @@ pub const Model = struct {
             }
         }
 
-        // 3. Vocab-sharded LM head + argmax
+        // 3. Vocab-sharded LM head + GPU argmax (fast path) or FP32 logits RDMA gather (sampling/penalties/grammar)
         const logit_rows: u32 = if (want_logits) (if (all_row_logits) rows else 1) else 0;
+        var enc_open = true;
         if (want_logits) {
             const in_off: usize = if (all_row_logits) 0 else @as(usize, rows - 1) * m.c.hidden_size * 2;
             const vlen = m.vocab.vocab_part.len();
             m.K.bf16Linear(enc, m.scratch.normed_bf16, in_off, m.vocab.lm_head, 0, m.scratch.logits_f32, 0, logit_rows, m.c.hidden_size, vlen, true);
             enc.barrier();
-            if (m.pair) |p| {
+            if (gather_logits) {
+                if (m.pair) |p| {
+                    const logit_bytes: usize = @as(usize, logit_rows) * vlen * 4;
+                    const dst = p.part();
+                    enc.end();
+                    enc_open = false;
+                    const b = cb.blit();
+                    b.copy(m.scratch.logits_f32, 0, dst.buf, dst.off, logit_bytes);
+                    b.end();
+                    const ex = p.encodeEventExchange(cb, logit_bytes);
+                    m.last_peer_logits_off = ex.recv_off;
+                }
+            } else if (m.pair) |p| {
                 const dst = p.part();
                 enc.setPipeline(m.K.pair_argmax);
                 enc.setBuffer(m.scratch.logits_f32, 0, 0);
@@ -180,7 +208,7 @@ pub const Model = struct {
                 enc.setBuffer(dst.buf, dst.off, 2);
                 enc.dispatchGroups(.{ .width = logit_rows }, .{ .width = 1024 });
                 enc.end();
-                const ex = try p.beginEventExchange(m.queue, &cb, @as(usize, logit_rows) * 8);
+                const ex = p.encodeEventExchange(cb, @as(usize, logit_rows) * 8);
                 enc = cb.compute(.serial);
                 enc.setPipeline(m.K.pair_pick);
                 enc.setBuffer(ex.wbuf, ex.send_off, 0);
@@ -197,7 +225,7 @@ pub const Model = struct {
             }
         }
 
-        enc.end();
+        if (enc_open) enc.end();
         cb.commit();
         cb.wait();
         if (cb.failure()) |msg| {
@@ -205,7 +233,7 @@ pub const Model = struct {
             return error.GpuFailure;
         }
         if (m.pair) |p| if (p.gaveUp() != 0 or p.failed.load(.acquire)) return error.PairLinkFailed;
-        if (want_logits) if (picks_out) |dst| {
+        if (want_logits and !gather_logits) if (picks_out) |dst| {
             @memcpy(dst[0..logit_rows], m.scratch.picks_u32.slice(u32, logit_rows));
         };
     }

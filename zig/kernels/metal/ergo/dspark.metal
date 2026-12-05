@@ -26,7 +26,7 @@ kernel void ergo_dspark_tap_pack(const device float* res [[buffer(0)]], device b
 }
 
 struct DsNormArgs {
-  uint rows, hidden, rank, has_pair;
+  uint rows, hidden, rank, has_pair, x_seq;
   float eps;
 };
 
@@ -48,7 +48,7 @@ kernel void ergo_dspark_rmsnorm(const device bfloat* x [[buffer(0)]], const devi
   for (uint c = tid; c < a.hidden; c += 256) out[off + c] = bfloat(float(x[off + c]) * inv * w[c]);
 }
 
-// Residual add (single or 2-Mac TP=2 rank-ordered FP32 sum) + Qwen3 RMSNorm -> BF16.
+// Residual add (single or 2-Mac TP=2 rank-ordered FP32 sum after in-CB SharedEvent sync) + Qwen3 RMSNorm -> BF16.
 kernel void ergo_dspark_add_rmsnorm(const device float* mine [[buffer(0)]], const device float* peer [[buffer(1)]],
                                     const device float* w [[buffer(2)]], device float* residual [[buffer(3)]],
                                     device bfloat* out [[buffer(4)]], constant DsNormArgs& a [[buffer(5)]],
@@ -289,11 +289,11 @@ kernel void ergo_dspark_markov_reduce(const device float* part_val [[buffer(0)]]
   }
 }
 
-// Merge 2-Mac Markov argmax pairs after MTLSharedEvent sync and store seq[step + 1].
+// Merge 2-Mac Markov argmax pairs after in-CB SharedEvent sync and store seq[step + 1].
 kernel void ergo_dspark_markov_pair_pick(const device uint* mine [[buffer(0)]], const device uint* peer [[buffer(1)]],
                                          device uint* seq [[buffer(2)]], constant uint& step [[buffer(3)]],
                                          uint tid [[thread_position_in_grid]]) {
-  if (tid != 0) return;
+  if (tid != 0u) return;
   float vm = as_type<float>(mine[0]);
   uint am = mine[1];
   float vp = as_type<float>(peer[0]);

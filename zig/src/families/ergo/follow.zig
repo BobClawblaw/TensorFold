@@ -26,26 +26,27 @@ pub fn begin(e: *Engine, i: u32, prompt: []const u32) !void {
     try e.begin(i, prompt);
 }
 
-pub fn chunk(e: *Engine, i: u32, at: u32, n: u32, every: bool) !?u32 {
+pub fn chunk(e: *Engine, i: u32, at: u32, n: u32, every: bool, gather_logits: bool) !?u32 {
     if (e.pair != null) {
         e.words.clearRetainingCapacity();
-        try put(e, &.{ i, at, n, @intFromBool(every) });
+        const flags: u32 = @as(u32, @intFromBool(every)) | (@as(u32, @intFromBool(gather_logits)) << 1);
+        try put(e, &.{ i, at, n, flags });
         try send(e, .chunk);
     }
-    return e.chunk(i, at, n, every);
+    return e.chunk(i, at, n, every, gather_logits);
 }
 
-pub fn window(e: *Engine, wins: []const eng.Win, out: []u32) !void {
+pub fn window(e: *Engine, wins: []const eng.Win, out: []u32, gather_logits: bool) !void {
     if (e.pair != null) {
         e.words.clearRetainingCapacity();
-        try put(e, &.{@intCast(wins.len)});
+        try put(e, &.{ @intCast(wins.len), @intFromBool(gather_logits) });
         for (wins) |w| {
             try put(e, &.{ w.slot, @intCast(w.tokens.len) });
             try put(e, w.tokens);
         }
         try send(e, .window);
     }
-    try e.window(wins, out);
+    try e.window(wins, out, gather_logits);
 }
 
 pub fn keep(e: *Engine, i: u32, kept: u32) !void {
@@ -135,15 +136,22 @@ pub fn follow(e: *Engine) !void {
         const kind = std.enums.fromInt(Kind, k) orelse return error.CommandOutOfStep;
         const res: anyerror!void = switch (kind) {
             .begin => e.begin(try r.one(), r.w[1..]),
-            .chunk => if (e.chunk(try r.one(), try r.one(), try r.one(), try r.one() != 0)) |_| {} else |err| err,
+            .chunk => blk: {
+                const slot = try r.one();
+                const at = try r.one();
+                const n = try r.one();
+                const flags = try r.one();
+                break :blk if (e.chunk(slot, at, n, (flags & 1) != 0, (flags & 2) != 0)) |_| {} else |err| err;
+            },
             .window => blk: {
                 const n = try r.one();
+                const gather = try r.one() != 0;
                 if (n == 0 or n > R) return error.CommandOutOfStep;
                 for (wins[0..n]) |*w| {
                     const slot = try r.one();
                     w.* = .{ .slot = slot, .tokens = try r.many(try r.one()) };
                 }
-                break :blk e.window(wins[0..n], &out);
+                break :blk e.window(wins[0..n], &out, gather);
             },
             .keep => e.keep(try r.one(), try r.one()),
             .draft => blk: {
