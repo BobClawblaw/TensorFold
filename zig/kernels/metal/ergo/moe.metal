@@ -1,5 +1,9 @@
 // Amazon-FMR/Ergo MoE Metal kernels: sigmoid+bias top-8 router, ReLU^2, EP=2 MXFP4 2-proj, per-expert RMSNorm combine.
 #include <metal_stdlib>
+#pragma METAL fp contract(off)
+#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#endif
 using namespace metal;
 
 struct ErgoRouterArgs {
@@ -253,26 +257,203 @@ kernel void ergo_exl3_group(const device uint* local_ids [[buffer(0)]], device u
   ind_dn[0] = a.dn_n / 32u; ind_dn[1] = num_active; ind_dn[2] = 1u;
 }
 
-inline float ergo_exl3_val(ushort state, uint codebook) {
-  uint x = uint(state) * (codebook == 2u ? 0x83DCD12Du : codebook == 1u ? 0xCBAC1FEDu : 89226354u);
-  if (codebook == 2u) {
-    const uint h = 1024u + (x & 255u) + ((x >> 8) & 255u) + ((x >> 16) & 255u) + (x >> 24);
-    return float(half(fma(float(h), float(as_type<half>(ushort(0x1EEE))), float(as_type<half>(ushort(0xC931))))));
-  }
-  if (codebook == 0u) x += 64248484u;
+inline half ergo_mul1_half(uint s) {
+  const uint x = s * 0x83DCD12Du;
+  const uint h = 1024u + (x & 255u) + ((x >> 8) & 255u) + ((x >> 16) & 255u) + (x >> 24);
+  return half(fma(float(h), float(as_type<half>(ushort(0x1EEE))), float(as_type<half>(ushort(0xC931)))));
+}
+
+inline half ergo_exl3_half(uint s, uint cb) {
+  if (cb == 2u) return ergo_mul1_half(s);
+  uint x = s * (cb == 1u ? 0xCBAC1FEDu : 89226354u);
+  if (cb == 0u) x += 64248484u;
   x = (x & 0x8FFF8FFFu) ^ 0x3B603B60u;
-  return float(half(float(as_type<half>(ushort(x))) + float(as_type<half>(ushort(x >> 16)))));
+  const half2 p = as_type<half2>(x);
+  return p.x + p.y;
+}
+
+inline ushort ergo_u32_state(const device uint* tile, uint map) {
+  const uint wi = map & 63u, off = (map >> 6) & 31u;
+  const uint lo = tile[wi];
+  const uint hi = tile[map >> 11];
+  const uint carry = (hi >> ((32u - off) & 31u)) & (0u - uint(off != 0u));
+  return ushort(((lo << off) | carry) >> 16);
 }
 
 struct ErgoExl3MatArgs {
   uint k, n, pad0, pad1;
 };
 
-// Grouped 4-simdgroup K-split EXL3 matmul with coalesced SRAM tile staging and pure ALU codebook decode.
-kernel void ergo_exl3_mul1_grouped(const device half* x [[buffer(0)]], const device ErgoExl3Desc* descs [[buffer(1)]],
-                                   const device uint* gbuf [[buffer(2)]], device float* sums [[buffer(3)]],
-                                   constant ErgoExl3MatArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
-                                   ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)
+inline short2 ergo_frag_home(ushort l) {
+  return short2(short((l & 8) + ((l & 1) << 2)), short(((l & 16) >> 2) | ((l >> 1) & 3)));
+}
+
+// Grouped 4-simdgroup K-split M5 tensor-unit (matmul2d 16x32x16) EXL3 matmul with static 5.0 bpw mul1 fast path.
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void ergo_exl3_mul1_grouped(const device half* X [[buffer(0)]], const device ErgoExl3Desc* descs [[buffer(1)]],
+                            const device uint* gbuf [[buffer(2)]], device float* sums [[buffer(3)]],
+                            constant ErgoExl3MatArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                            ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+  constexpr uint SK = 4u;
+  const uint le = gbuf[8u + tg.y];
+  const uint count = gbuf[264u + le];
+  const uint off = gbuf[520u + le];
+  const device uint* members = gbuf + 776u;
+  const uint w0 = 32u * tg.x;
+  const uint K = a.k;
+
+  const device ErgoExl3Desc* d = descs + le;
+  const ulong ks = d->tile_k_stride, ns = d->tile_n_stride;
+  const uint halves = d->halves;
+  const uint cb = d->codebook;
+  const bool fast10 = (halves == 10u && cb == 2u);
+
+  const short2 home = ergo_frag_home(lane);
+  const uint hx = uint(home.x), hy = uint(home.y);
+  const uint L0 = 4u * hy + ((hx & 4u) >> 1);
+  const uint start0 = (5u * (L0 * 8u + 2u * (hx >> 3)) + 1269u) % 1280u;
+  const uint s0 = start0 >> 5, sl = start0 & 31u;
+  const uint s1 = (s0 + 1u == 40u) ? 0u : (s0 + 1u);
+  const uint s2 = (s1 + 1u == 40u) ? 0u : (s1 + 1u);
+  const uint s3 = (s2 + 1u == 40u) ? 0u : (s2 + 1u);
+  const uint sr = (32u - sl) & 31u;
+  const uint cmask = 0u - uint(sl != 0u);
+
+  uint maps[8];
+  if (!fast10) {
+    const uint ring = 128u * halves;
+    for (uint e = 0u; e < 8u; ++e) {
+      const uint nl = hy + ((e >> 2) << 3);
+      const uint kl = hx + (e & 3u);
+      const uint lp = 4u * (nl & 7u) + ((kl & 7u) >> 1);
+      const uint jj = 4u * (nl >> 3) + 2u * (kl >> 3) + (kl & 1u);
+      const uint p = lp * 8u + jj;
+      const uint end = ((p + 1u) * halves - ((halves & 1u) ? ((p + 1u) & 1u) : 0u)) / 2u;
+      const uint st = (end + ring - 16u) % ring;
+      const uint wi = st / 32u, bo = st % 32u;
+      const uint nx = (wi + 1u == 4u * halves) ? 0u : (wi + 1u);
+      maps[e] = wi | (bo << 6) | (nx << 11);
+    }
+  }
+
+  const uint steps = K / (16u * SK);
+  const uint k_sg = uint(sg) * steps;
+  const device uchar* base0 = d->trellis + ulong(k_sg) * ks + ulong(w0 / 16u) * ns;
+  const device uchar* base1 = base0 + ns;
+
+  using namespace mpp::tensor_ops;
+  constexpr auto shape = matmul2d_descriptor(16, 32, 16, false, true, false,
+                                             matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<shape, execution_simdgroup> op;
+  auto left = op.template get_left_input_cooperative_tensor<half, half, float>();
+  auto right = op.template get_right_input_cooperative_tensor<half, half, float>();
+  threadgroup float part[SK * 8u * 32u];
+
+  for (uint m0 = 0u; m0 < count; m0 += 16u) {
+    const uint chunk = min(16u, count - m0);
+    const bool live0 = hy < chunk;
+    const bool live1 = (hy + 8u) < chunk;
+    const uint p0 = live0 ? members[off + m0 + hy] : 0u;
+    const uint p1 = live1 ? members[off + m0 + hy + 8u] : 0u;
+    const device half* x0 = X + ulong(p0) * K + hx + 16u * k_sg;
+    const device half* x1 = X + ulong(p1) * K + hx + 16u * k_sg;
+    const device uchar* r0 = base0;
+    const device uchar* r1 = base1;
+
+    auto acc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>,
+                                                              metal::remove_addrspace_t<decltype(right)>, float>();
+    #pragma clang loop unroll(full)
+    for (short e = 0; e < 16; ++e) acc[e] = 0.0f;
+
+    for (uint step = 0u; step < steps; ++step) {
+      const half4 lx0 = live0 ? *(const device half4*)x0 : half4(half(0.0));
+      const half4 lx1 = live1 ? *(const device half4*)x1 : half4(half(0.0));
+      x0 += 16u; x1 += 16u;
+      const device uint* t0 = reinterpret_cast<const device uint*>(r0);
+      const device uint* t1 = reinterpret_cast<const device uint*>(r1);
+      r0 += ks; r1 += ks;
+
+      if (fast10) {
+        const uint a0 = t0[s0], a1 = t0[s1], a2 = t0[s2], a3 = t0[s3];
+        const uint w0a = (a0 << sl) | ((a1 >> sr) & cmask);
+        const uint w1a = (a1 << sl) | ((a2 >> sr) & cmask);
+        const uint w2a = (a2 << sl) | ((a3 >> sr) & cmask);
+        const ulong u0 = (ulong(w0a) << 32) | ulong(w1a);
+        const ulong u1 = (ulong(w1a) << 32) | ulong(w2a);
+
+        const uint b0 = t1[s0], b1 = t1[s1], b2 = t1[s2], b3 = t1[s3];
+        const uint w0b = (b0 << sl) | ((b1 >> sr) & cmask);
+        const uint w1b = (b1 << sl) | ((b2 >> sr) & cmask);
+        const uint w2b = (b2 << sl) | ((b3 >> sr) & cmask);
+        const ulong v0 = (ulong(w0b) << 32) | ulong(w1b);
+        const ulong v1 = (ulong(w1b) << 32) | ulong(w2b);
+
+        right[0]  = ergo_mul1_half(uint(ushort(u0 >> 48u))); right[8]  = ergo_mul1_half(uint(ushort(v0 >> 48u)));
+        right[1]  = ergo_mul1_half(uint(ushort(u0 >> 43u))); right[9]  = ergo_mul1_half(uint(ushort(v0 >> 43u)));
+        right[2]  = ergo_mul1_half(uint(ushort(u1 >> 40u))); right[10] = ergo_mul1_half(uint(ushort(v1 >> 40u)));
+        right[3]  = ergo_mul1_half(uint(ushort(u1 >> 35u))); right[11] = ergo_mul1_half(uint(ushort(v1 >> 35u)));
+        right[4]  = ergo_mul1_half(uint(ushort(u0 >> 28u))); right[12] = ergo_mul1_half(uint(ushort(v0 >> 28u)));
+        right[5]  = ergo_mul1_half(uint(ushort(u0 >> 23u))); right[13] = ergo_mul1_half(uint(ushort(v0 >> 23u)));
+        right[6]  = ergo_mul1_half(uint(ushort(u1 >> 20u))); right[14] = ergo_mul1_half(uint(ushort(v1 >> 20u)));
+        right[7]  = ergo_mul1_half(uint(ushort(u1 >> 15u))); right[15] = ergo_mul1_half(uint(ushort(v1 >> 15u)));
+      } else {
+        #pragma clang loop unroll(full)
+        for (uint e = 0u; e < 8u; ++e) {
+          right[e]      = ergo_exl3_half(uint(ergo_u32_state(t0, maps[e])), cb);
+          right[8u + e] = ergo_exl3_half(uint(ergo_u32_state(t1, maps[e])), cb);
+        }
+      }
+      left[0] = lx0[0]; left[1] = lx0[1]; left[2] = lx0[2]; left[3] = lx0[3];
+      left[4] = lx1[0]; left[5] = lx1[1]; left[6] = lx1[2]; left[7] = lx1[3];
+      op.run(left, right, acc);
+    }
+
+    if (live0) {
+      const uint b = (uint(sg) * 8u + hy) * 32u + hx;
+      #pragma clang loop unroll(full)
+      for (short e = 0; e < 4; ++e) {
+        part[b + uint(e)] = acc[e];
+        part[b + 16u + uint(e)] = acc[8 + e];
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = uint(sg); r < min(8u, chunk); r += SK) {
+      const uint pair = members[off + m0 + r];
+      float v = part[r * 32u + lane];
+      #pragma clang loop unroll(full)
+      for (uint o = 1u; o < SK; ++o) v += part[(o * 8u + r) * 32u + lane];
+      sums[ulong(pair) * a.n + w0 + lane] = v;
+    }
+    if (chunk > 8u) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (live1) {
+        const uint b = (uint(sg) * 8u + hy) * 32u + hx;
+        #pragma clang loop unroll(full)
+        for (short e = 0; e < 4; ++e) {
+          part[b + uint(e)] = acc[4 + e];
+          part[b + 16u + uint(e)] = acc[12 + e];
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint r = uint(sg); r < chunk - 8u; r += SK) {
+        const uint pair = members[off + m0 + 8u + r];
+        float v = part[r * 32u + lane];
+        #pragma clang loop unroll(full)
+        for (uint o = 1u; o < SK; ++o) v += part[(o * 8u + r) * 32u + lane];
+        sums[ulong(pair) * a.n + w0 + lane] = v;
+      }
+    }
+    if (m0 + 16u < count) threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+#else
+// Pre-Metal-4 fallback: 4-simdgroup K-split grouped EXL3 matmul with pure ALU codebook decode.
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void ergo_exl3_mul1_grouped(const device half* x [[buffer(0)]], const device ErgoExl3Desc* descs [[buffer(1)]],
+                            const device uint* gbuf [[buffer(2)]], device float* sums [[buffer(3)]],
+                            constant ErgoExl3MatArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                            ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
   const uint nb = tg.x * 32u;
   const uint le = gbuf[8u + tg.y];
   const uint count = gbuf[264u + le];
@@ -280,78 +461,33 @@ kernel void ergo_exl3_mul1_grouped(const device half* x [[buffer(0)]], const dev
   const device uint* members = gbuf + 776u;
 
   const device uchar* data = descs[le].trellis;
-  const ulong ks = descs[le].tile_k_stride;
-  const ulong ns = descs[le].tile_n_stride;
-  const uint halves = descs[le].halves;
-  const uint codebook = descs[le].codebook;
-  const uint nwords = 4u * halves;
-  const uint cc = lane & 15u, tile_sel = lane >> 4;
-  const uint ring = 128u * halves;
-
+  const ulong ks = descs[le].tile_k_stride, ns = descs[le].tile_n_stride;
+  const uint halves = descs[le].halves, codebook = descs[le].codebook;
+  const uint nwords = 4u * halves, cc = lane & 15u, tile_sel = lane >> 4, ring = 128u * halves;
   uint maps[16];
-  #pragma unroll
   for (uint i = 0u; i < 16u; ++i) {
     const uint m = (i & 7u) >> 1, n = (i & 1u) + 2u * ((i >> 3) & 1u);
     const uint p = (4u * (cc & 7u) + m) * 8u + 4u * (cc >> 3) + n;
     const uint end = ((p + 1u) * halves - ((halves & 1u) ? ((p + 1u) & 1u) : 0u)) / 2u;
-    const uint start = (end + ring - 16u) % ring;
-    const uint wi = start / 32u, bo = start % 32u, nx = (wi + 1u == nwords) ? 0u : (wi + 1u);
+    const uint st = (end + ring - 16u) % ring;
+    const uint wi = st / 32u, bo = st % 32u, nx = (wi + 1u == nwords) ? 0u : (wi + 1u);
     maps[i] = wi | (bo << 6) | (nx << 11);
   }
-
-  threadgroup uint tbuf[4][2][64];
-  threadgroup float red[4][4][32];
-  const ulong col0 = ulong(nb >> 4) * ns;
-  const ulong col1 = ulong((nb >> 4) + 1u) * ns;
-
-  for (uint m0 = 0u; m0 < count; m0 += 4u) {
-    const uint m_cnt = min(4u, count - m0);
+  threadgroup float red[4][32];
+  const ulong col = ulong((nb >> 4) + tile_sel) * ns;
+  for (uint m0 = 0u; m0 < count; ++m0) {
     const uint p0 = members[off + m0];
-    const uint p1 = (m_cnt > 1u) ? members[off + m0 + 1u] : p0;
-    const uint p2 = (m_cnt > 2u) ? members[off + m0 + 2u] : p0;
-    const uint p3 = (m_cnt > 3u) ? members[off + m0 + 3u] : p0;
     const device half* x0 = x + ulong(p0) * a.k;
-    const device half* x1 = x + ulong(p1) * a.k;
-    const device half* x2 = x + ulong(p2) * a.k;
-    const device half* x3 = x + ulong(p3) * a.k;
-    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-
+    float acc0 = 0.0f;
     for (uint kb = uint(sg) * 16u; kb < a.k; kb += 64u) {
-      const ulong rbase = ulong(kb >> 4) * ks;
-      const device uint* t0 = reinterpret_cast<const device uint*>(data + rbase + col0);
-      const device uint* t1 = reinterpret_cast<const device uint*>(data + rbase + col1);
-      for (uint w = lane; w < nwords; w += 32u) {
-        tbuf[sg][0][w] = t0[w];
-        tbuf[sg][1][w] = t1[w];
-      }
-      simdgroup_barrier(mem_flags::mem_threadgroup);
-      #pragma unroll
-      for (uint i = 0u; i < 16u; ++i) {
-        const uint mp = maps[i];
-        const uint wi = mp & 63u, bo = (mp >> 6) & 31u;
-        const uint lo = tbuf[sg][tile_sel][wi];
-        const uint hi = tbuf[sg][tile_sel][mp >> 11];
-        const uint carry = (hi >> ((32u - bo) & 31u)) & (0u - uint(bo != 0u));
-        const ushort state = ushort(((lo << bo) | carry) >> 16);
-        const float wv = ergo_exl3_val(state, codebook);
-        acc0 = fma(float(x0[kb + i]), wv, acc0);
-        if (m_cnt > 1u) acc1 = fma(float(x1[kb + i]), wv, acc1);
-        if (m_cnt > 2u) acc2 = fma(float(x2[kb + i]), wv, acc2);
-        if (m_cnt > 3u) acc3 = fma(float(x3[kb + i]), wv, acc3);
-      }
+      const device uint* t = reinterpret_cast<const device uint*>(data + ulong(kb >> 4) * ks + col);
+      for (uint i = 0u; i < 16u; ++i)
+        acc0 = fma(float(x0[kb + i]), float(ergo_exl3_half(uint(ergo_u32_state(t, maps[i])), codebook)), acc0);
     }
-
-    red[0][sg][lane] = acc0;
-    if (m_cnt > 1u) red[1][sg][lane] = acc1;
-    if (m_cnt > 2u) red[2][sg][lane] = acc2;
-    if (m_cnt > 3u) red[3][sg][lane] = acc3;
+    red[sg][lane] = acc0;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-      sums[ulong(p0) * a.n + nb + lane] = red[0][0][lane] + red[0][1][lane] + red[0][2][lane] + red[0][3][lane];
-      if (m_cnt > 1u) sums[ulong(p1) * a.n + nb + lane] = red[1][0][lane] + red[1][1][lane] + red[1][2][lane] + red[1][3][lane];
-      if (m_cnt > 2u) sums[ulong(p2) * a.n + nb + lane] = red[2][0][lane] + red[2][1][lane] + red[2][2][lane] + red[2][3][lane];
-      if (m_cnt > 3u) sums[ulong(p3) * a.n + nb + lane] = red[3][0][lane] + red[3][1][lane] + red[3][2][lane] + red[3][3][lane];
-    }
+    if (sg == 0u) sums[ulong(p0) * a.n + nb + lane] = red[0][lane] + red[1][lane] + red[2][lane] + red[3][lane];
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
+#endif
