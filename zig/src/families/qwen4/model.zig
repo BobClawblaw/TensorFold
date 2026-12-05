@@ -10,10 +10,12 @@ pub fn Model(comptime B: type) type {
         pub const Norm = struct { buffer: B.Buffer, centered: bool, prepared: bool = true, mid_bf16: bool = true };
         pub const Hc = struct { norm: Norm, down: Matrix, up: Matrix, inject: ?Matrix };
         pub const Dense = struct { gate: Matrix, up: Matrix, down: Matrix };
+        pub const SharedExpert = struct { gate_weight: Matrix, gate: Matrix, up: Matrix, down: Matrix };
+        pub const Moe = struct { router: Matrix, shared: ?SharedExpert, experts: Weights.Experts };
         pub const Linear = struct { qkv: Matrix, z: Matrix, a: Matrix, b: Matrix, out: Matrix, conv: B.Buffer, conv_bf16: bool, alog: B.Buffer, dt: B.Buffer, norm: Norm };
         pub const Indexed = struct { q: Matrix, k: Matrix, v: Matrix, out: Matrix, index: Matrix, qn: Norm, kn: Norm, iqn: Norm, ikn: Norm };
-        pub const Ple = struct { key: Matrix, value: Matrix, key_norm: Norm, query_norm: Norm, conv_norm: Norm, conv: B.Buffer, table: []const u8, policy: ngram.View };
-        pub const Layer = struct { attention: Hc, mlp: Hc, dense: Dense, mixer: union(enum) { linear: Linear, indexed: Indexed }, ple: ?Ple };
+        pub const Ple = struct { key: Matrix, value: Matrix, key_norm: Norm, query_norm: Norm, conv_norm: Norm, conv: B.Buffer, table: []const u8, policy: ngram.View, sharding: @import("weights.zig").PleSharding = .single, total_rows: usize = 0, parts: usize = 1 };
+        pub const Layer = struct { attention: Hc, mlp: Hc, dense: Dense = undefined, moe: ?Moe = null, mixer: union(enum) { linear: Linear, indexed: Indexed }, ple: ?Ple };
         storage: std.heap.ArenaAllocator,
         weights: *Weights,
         c: *const cfg.Config,
@@ -35,7 +37,8 @@ pub fn Model(comptime B: type) type {
                 layer.* = .{
                     .attention = try loader.hc(try loader.name("{s}.attn_hyper_connection", .{stem}), true),
                     .mlp = try loader.hc(try loader.name("{s}.mlp_hyper_connection", .{stem}), true),
-                    .dense = .{ .gate = try loader.matrix(stem, "mlp.gate_proj", c.intermediate, c.hidden), .up = try loader.matrix(stem, "mlp.up_proj", c.intermediate, c.hidden), .down = try loader.matrix(stem, "mlp.down_proj", c.hidden, c.intermediate) },
+                    .dense = if (c.is_moe) undefined else .{ .gate = try loader.matrix(stem, "mlp.gate_proj", c.intermediate, c.hidden), .up = try loader.matrix(stem, "mlp.up_proj", c.intermediate, c.hidden), .down = try loader.matrix(stem, "mlp.down_proj", c.hidden, c.intermediate) },
+                    .moe = if (c.is_moe) try loader.moe(stem) else null,
                     .mixer = switch (c.kinds[i]) {
                         .linear_attention => .{ .linear = try loader.linear(stem) },
                         .indexed_attention => .{ .indexed = try loader.indexed(stem) },
@@ -117,10 +120,29 @@ pub fn Model(comptime B: type) type {
                     .ikn = try l.norm(stem, "indexer.k_layernorm.weight", true),
                 };
             }
+            fn moe(l: *Loader, layer: []const u8) !Moe {
+                const c = l.w.c;
+                const stem = try l.join(layer, "mlp");
+                const shared: ?SharedExpert = if (c.shared_intermediate > 0) .{
+                    .gate_weight = try l.matrix(stem, "shared_expert_gate", 1, c.hidden),
+                    .gate = try l.matrix(stem, "shared_expert.gate_proj", c.shared_intermediate, c.hidden),
+                    .up = try l.matrix(stem, "shared_expert.up_proj", c.shared_intermediate, c.hidden),
+                    .down = try l.matrix(stem, "shared_expert.down_proj", c.hidden, c.shared_intermediate),
+                } else null;
+                const exp_key = try l.join(stem, "experts");
+                const experts = l.w.experts.get(exp_key) orelse return l.p.reject(exp_key);
+                return .{
+                    .router = try l.matrix(stem, "gate", c.num_experts, c.hidden),
+                    .shared = shared,
+                    .experts = experts,
+                };
+            }
             fn ple(l: *Loader, layer: []const u8, ordinal: usize) !Ple {
                 const c = l.w.c;
                 const stem = try l.join(layer, "ple");
                 const policy = try ngram.Policy.init(l.a, c.ngram, c.ngram_heads, c.vocab, c.ple_eos, c.ngram_vocab, c.seed, ordinal);
+                const heads = (c.ngram - 1) * c.ngram_heads;
+                const total_rows = try ngram.tableRows(c.ngram_vocab, heads, ordinal, c.ngram_divisor);
                 return .{
                     .key = try l.matrix(stem, "key_proj", c.wide(), c.ple_dim),
                     .value = try l.matrix(stem, "value_proj", c.hidden, c.ple_dim),
@@ -130,6 +152,9 @@ pub fn Model(comptime B: type) type {
                     .conv = try l.vector(stem, "conv1d.weight"),
                     .table = try l.join(stem, "ple_embedding.ngram_embedding"),
                     .policy = policy.view(),
+                    .sharding = l.w.reader.ple_sharding,
+                    .total_rows = total_rows,
+                    .parts = if (c.ngram_parts > 0) c.ngram_parts else 1,
                 };
             }
         };

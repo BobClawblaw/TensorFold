@@ -38,7 +38,11 @@ pub fn Ops(comptime G: type) type {
         pub fn project(o: *Self, matrix: Model.Matrix, x: Tensor) !Tensor {
             if (x.width != matrix.params.k or x.kind != .bf16) return error.Qwen4ProjectionShape;
             const y = try o.take(x.rows, @intCast(matrix.params.n));
-            try o.gpu.project(matrix, x, y);
+            if (@hasDecl(G, "projectScratch")) {
+                try o.gpu.projectScratch(o.scratch, matrix, x, y);
+            } else {
+                try o.gpu.project(matrix, x, y);
+            }
             return y;
         }
         pub fn embed(o: *Self, tokens: []const u32, hidden: usize, streams: usize) !Tensor {
@@ -238,7 +242,19 @@ pub fn Ops(comptime G: type) type {
             for (tokens, 0..) |token, r| {
                 try w.policy.step(tail, token, ids);
                 for (ids, 0..) |id, j| {
-                    try o.model.weights.lookup(w.table, id, row, o.problem);
+                    if (w.sharding == .single) {
+                        try o.model.weights.lookup(w.table, id, row, o.problem);
+                    } else {
+                        const base = w.total_rows / w.parts;
+                        const extra = w.total_rows % w.parts;
+                        const cut = extra * (base + 1);
+                        const shard: usize = if (id < cut) id / (base + 1) else extra + (id - cut) / base;
+                        const local: usize = if (id < cut) id % (base + 1) else (id - cut) % base;
+                        const sep: []const u8 = if (w.sharding == .shards_dot) "shards." else "shard_";
+                        var nb: [320]u8 = undefined;
+                        const sname = try std.fmt.bufPrint(&nb, "{s}.{s}{d}", .{ w.table, sep, shard });
+                        try o.model.weights.lookup(sname, local, row, o.problem);
+                    }
                     try o.scratch.backend.write(embedding.buffer, embedding.offset + ((r + offset) * c.ple_dim + j * width) * 2, std.mem.sliceAsBytes(row));
                 }
             }
@@ -248,8 +264,13 @@ pub fn Ops(comptime G: type) type {
             try o.note(null, "", "head", y);
             return y;
         }
-        pub fn routed(_: *Self, _: usize, _: Tensor) !Tensor {
-            return error.Qwen4RoutedLayer;
+        pub fn routed(o: *Self, layer: usize, x: Tensor) !Tensor {
+            if (!@hasDecl(G, "routed")) return error.Qwen4RoutedLayer;
+            const m = o.model.layers[layer].moe orelse return error.Qwen4RoutedLayer;
+            const y = try o.take(x.rows, o.model.c.hidden);
+            try o.gpu.routed(o.scratch, layer, m, x, y);
+            try o.note(layer, "mlp", "output", y);
+            return y;
         }
         /// Every boundary writes the persistent residual in place before temporary ranges can be reused.
         pub fn finishLayer(o: *Self, h: Tensor) !void {

@@ -6,13 +6,19 @@ const cfg = @import("config.zig");
 const st = @import("state.zig");
 const wts = @import("weights.zig");
 const tfq5_metal = @import("../../core/tfq5_metal.zig");
+const exl3_proj = @import("../../core/exl3_projection.zig");
+const taps = @import("taps.zig");
 const Model = @import("model.zig").Model;
 const Glue = @import("model.zig").Glue;
 
+pub const TapFn = taps.TapFn;
+pub const LayerTap = taps.LayerTap;
+pub const runWithTaps = taps.runWithTaps;
+
 /// The glue kernels' constants (glue.metal's ll_args).
-const Args = extern struct { rows: u32 = 0, width: u32 = 0, heads: u32 = 0, eps: f32 = 0 };
+pub const Args = extern struct { rows: u32 = 0, width: u32 = 0, heads: u32 = 0, eps: f32 = 0 };
 /// The q, k and v preparation's constants (glue.metal's ll_prep_args).
-const PArgs = extern struct { rows: u32, heads: u32, kv_heads: u32, pos: u32, stride: u32 };
+pub const PArgs = extern struct { rows: u32, heads: u32, kv_heads: u32, pos: u32, stride: u32 };
 /// The bf16 row projection's constants (core/bf16_matvec.metal's tf_bf16_mv_args).
 const MArgs = extern struct { rows: u32, n: u32, k: u32, ldy: u32 };
 /// The int4 row projection's constants (glue.metal's ll_q4_args).
@@ -20,12 +26,12 @@ const Q4Args = extern struct { rows: u32, n0: u32, n1: u32, n2: u32, k: u32, ldy
 /// The decode attention's constants (glue.metal's ll_vec_args).
 const VArgs = extern struct { rows: u32, pos: u32, heads: u32, groups: u32, blocks: u32, chunk: u32, first: u32, scale: f32 };
 
-const Enc = struct {
+pub const Enc = struct {
     e: mtl.ComputeEncoder,
     m: *const Model,
     s: *st.Scratch,
 
-    fn glue(x: Enc, g: Glue, args: anytype, bufs: []const B, grid: [3]usize, group: [3]usize, groups: bool) void {
+    pub fn glue(x: Enc, g: Glue, args: anytype, bufs: []const B, grid: [3]usize, group: [3]usize, groups: bool) void {
         x.e.setPipeline(x.m.pipe(g));
         for (bufs, 0..) |r, slot| {
             if (r.args) x.e.setValue(args, slot) else x.e.setBuffer(r.buf, r.off, slot);
@@ -36,7 +42,7 @@ const Enc = struct {
     }
 
     /// y [rows, d.n] (rows `ldy` apart, at byte `out_off`) = x W^T: the GEMM a prompt chunk, the row kernels a window.
-    fn dense(x: Enc, d: wts.Dense, in: mtl.Buffer, out: mtl.Buffer, out_off: usize, n_rows: usize, ldy: usize) void {
+    pub fn dense(x: Enc, d: wts.Dense, in: mtl.Buffer, out: mtl.Buffer, out_off: usize, n_rows: usize, ldy: usize) void {
         const e = x.e;
         if (d.tfq5) |w5| {
             const pipes = &x.m.tfq5_pipes.?;
@@ -72,6 +78,18 @@ const Enc = struct {
             }
             return;
         }
+        if (d.exl3) |ex| {
+            exl3_proj.encode(
+                &x.m.exl3_pipes.?,
+                e,
+                ex,
+                .{ .buffer = in },
+                .{ .buffer = out, .offset = out_off },
+                .{ .buffer = x.s.exl3_scratch },
+                .{ .count = n_rows, .x_stride = d.k, .y_stride = ldy, .output = .bf16 },
+            ) catch unreachable;
+            return;
+        }
         if (d.int4) |q| {
             if (n_rows <= st.batch_rows) return x.q4Rows(&.{d}, in, out, out_off, n_rows, ldy);
             const ma = MArgs{ .rows = @intCast(n_rows), .n = @intCast(d.n), .k = @intCast(d.k), .ldy = @intCast(ldy) };
@@ -94,7 +112,7 @@ const Enc = struct {
     }
 
     /// Up to three int4 tensors on the same input as one dispatch of the row kernel, their columns side by side.
-    fn q4Rows(x: Enc, parts: []const wts.Dense, in: mtl.Buffer, out: mtl.Buffer, out_off: usize, n_rows: usize, ldy: usize) void {
+    pub fn q4Rows(x: Enc, parts: []const wts.Dense, in: mtl.Buffer, out: mtl.Buffer, out_off: usize, n_rows: usize, ldy: usize) void {
         var n: [3]u32 = @splat(0);
         var bufs: [12]B = undefined;
         bufs[0] = b(in);
@@ -130,16 +148,16 @@ const Enc = struct {
 };
 
 pub const B = struct { buf: mtl.Buffer = undefined, off: usize = 0, args: bool = false };
-fn b(buf: mtl.Buffer) B {
+pub fn b(buf: mtl.Buffer) B {
     return .{ .buf = buf };
 }
-fn bo(buf: mtl.Buffer, off: usize) B {
+pub fn bo(buf: mtl.Buffer, off: usize) B {
     return .{ .buf = buf, .off = off };
 }
-fn t(x: wts.Tensor) B {
+pub fn t(x: wts.Tensor) B {
     return .{ .buf = x.buffer, .off = x.offset };
 }
-const A = B{ .args = true };
+pub const A = B{ .args = true };
 
 /// All rows' logits or the last's; ids on the GPU; the last row drawn on the GPU; committed unwaited into `flight`.
 pub const Out = struct { all: bool = false, timing: ?*Timing = null, ids: ?B = null, draw: ?Draw = null, flight: ?*mtl.CommandBuffer = null };
@@ -377,7 +395,7 @@ fn layer(x: Enc, segments: []const Segment, l: wts.Layer, i: usize, n: usize, co
 }
 
 /// One stream's scratch rows base..: q and k rotated, k and v into its cache at their positions, attention to s.att.
-fn attention(x: Enc, cache: *st.Cache, i: usize, base: usize, n: usize) !void {
+pub fn attention(x: Enc, cache: *st.Cache, i: usize, base: usize, n: usize) !void {
     const s = x.s;
     const c = &x.m.config;
     const start = cache.len;

@@ -274,6 +274,8 @@ pub fn metalTargets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
         .{ .name = "tf-minimax-run", .path = "zig/tests/minimax_m3/run.zig", .about = "MiniMax-M3.1-Flash greedy tokens, every position's logits or a prompt's last logits, for the reference's check" },
         .{ .name = "tf-minimax-vision", .path = "zig/tests/minimax_m3/vision.zig", .about = "MiniMax-M3.1-Flash's image tower alone: an image's patches and text rows, for tools/vision_ref.py's check" },
         .{ .name = "tf-llama-run", .path = "zig/tests/llama/run.zig", .about = "Llama on Metal: greedy tokens, every position's logits or a prompt's last logits, for the reference's check" },
+        .{ .name = "tf-exl3-eval", .path = "zig/tests/llama/exl3_eval.zig", .about = "Llama/Qwen2 EXL3 Metal Hessian collector and BF16-vs-EXL3 KL/PPL evaluator" },
+        .{ .name = "tf-qwen4-eval", .path = "zig/tests/qwen4/eval.zig", .about = "Qwen4 / Qwen4-MoE Metal logits dump, prefill/decode bench, and BF16+EXL3 selftest" },
         .{ .name = "tf-flint-run", .path = "zig/tests/flint/run.zig", .about = "Flint greedy tokens, every position's logits or a prompt's last logits, for the reference's check" },
         .{ .name = "tf-ricursive-run", .path = "zig/tests/ricursive/run.zig", .about = "Ripple on Metal: greedy tokens, every position's logits, a prompt's last logits or forced steps, for the reference's check" },
         .{ .name = "tf-qwen36-row-seam", .path = "zig/tests/qwen36_row_seam.zig", .about = "Model-free fixture: the row projection's bias sums stay fp32 at every width" },
@@ -289,6 +291,7 @@ pub fn metalTargets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
             .imports = &.{ .{ .name = "metal", .module = metal }, .{ .name = "tensorfold", .module = engine }, .{ .name = "core", .module = engine }, .{ .name = "cluster", .module = cluster }, .{ .name = "kernel_sources", .module = sources }, .{ .name = "native_engines", .module = engines }, .{ .name = "engine_api", .module = api }, .{ .name = "tokenizer", .module = tokenizer }, exlr8_build.cliImport(b, target, optimize, engine) },
         });
         if (std.mem.eql(u8, p.name, "tensorfold")) mod.addImport("glm_tfq3_check", engine);
+        if (std.mem.eql(u8, p.name, "tf-qwen4-eval")) @import("qwen4.zig").metalNative(b, target, mod);
         if (p.c_source) |file| {
             mod.addCSourceFile(.{ .file = b.path(file), .flags = &.{"-std=c11"} });
         }
@@ -440,6 +443,7 @@ pub fn metalEngineModules(b: *std.Build, target: std.Build.ResolvedTarget, optim
         metal.linkFramework("Metal", .{});
         metal.linkFramework("Foundation", .{});
         metal.linkFramework("IOSurface", .{}); // the Neural Engine's prompt share passes IOSurfaces
+        metal.linkFramework("Accelerate", .{});
         metal.linkSystemLibrary("objc", .{});
     }
     const lanes = b.createModule(.{ .root_source_file = b.path("zig/src/core/lanes/lanes.zig"), .target = target, .optimize = optimize, .link_libc = true });
@@ -474,6 +478,7 @@ pub fn metalEngineModules(b: *std.Build, target: std.Build.ResolvedTarget, optim
     engine.addImport("inkling2_small_ops_plan", inkling2_small_ops_plan);
     engine.addImport("engram_hash_core", b.createModule(.{ .root_source_file = b.path("zig/src/families/deepseek_v41/engram_hash.zig"), .target = target, .optimize = optimize }));
     engine.addImport("config_number", b.createModule(.{ .root_source_file = b.path("zig/src/families/deepseek_v41/config_number.zig") }));
+    engine.addImport("exl3_quant", @import("exl3_quant.zig").engineModule(b, target, optimize, metal, sources, engine));
     return .{ .metal = metal, .lanes = lanes, .fabric = fabric, .sources = sources, .engine = engine, .living = living, .qwen27 = qwen27_build.engineModules(b, target, metal, sources, engine) };
 }
 

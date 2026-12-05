@@ -4,11 +4,13 @@ const mtl = @import("metal");
 const ck = @import("../../core/checkpoint_metal.zig");
 const tfq5_metal = @import("../../core/tfq5_metal.zig");
 const tfq5_store = @import("../../core/tfq5_metal_store.zig");
+const exl3_proj = @import("../../core/exl3_projection.zig");
+const exl3_load = @import("../../core/exl3_load.zig");
 const cfg = @import("config.zig");
 
 pub const Tensor = ck.Tensor;
 
-/// A bf16 [n, k] matrix in place, an int4 triple, or a TFQ5 (1.5..5.0 bpw / mixed-rowblk) weight.
+/// A bf16 [n, k] matrix in place, an int4 triple, a TFQ5 weight, or a zero-copy EXL3 matrix.
 pub const Dense = struct {
     buf: mtl.Buffer,
     off: usize,
@@ -16,6 +18,7 @@ pub const Dense = struct {
     k: usize,
     int4: ?Int4 = null,
     tfq5: ?tfq5_metal.Weight = null,
+    exl3: ?exl3_proj.Matrix = null,
 };
 
 /// compressed-tensors' int4 [n, k]: codes at Dense.buf (i32 [n, k / 8], element 8c + e in bits 4e of word c, + 8).
@@ -134,7 +137,7 @@ const Proj = struct {
     fn get(p: Proj, prefix: []const u8, suffix: []const u8, n: usize, k: usize) !Dense {
         var buf: [128]u8 = undefined;
         return switch (p.weights) {
-            .bf16, .tfq5 => dense(p.c, prefix, try name(&buf, suffix, ".weight"), n, k),
+            .bf16, .tfq5, .exl3 => dense(p.c, prefix, try name(&buf, suffix, ".weight"), n, k),
             .int4_g32 => int4(p.c, prefix, suffix, n, k),
         };
     }
@@ -216,11 +219,148 @@ pub fn loadTfq5(gpa: std.mem.Allocator, c: *const ck.Checkpoint, store: *const t
     return w;
 }
 
+fn requireAligned(t: Tensor, dtype: ck.DType, dims: []const usize, align_bytes: usize) error{UnexpectedLlamaTensor}!void {
+    if (t.dtype != dtype or t.rank != dims.len or t.rank > t.shape.len or t.offset % align_bytes != 0) return error.UnexpectedLlamaTensor;
+    if (!std.mem.eql(usize, t.shape[0..t.rank], dims)) return error.UnexpectedLlamaTensor;
+    var bytes: usize = dtype.size();
+    for (dims) |d| bytes = std.math.mul(usize, bytes, d) catch return error.UnexpectedLlamaTensor;
+    if (t.bytes != bytes) return error.UnexpectedLlamaTensor;
+}
+
+fn exl3Codebook(c: *const ck.Checkpoint, key: []const u8) !exl3_proj.format.Codebook {
+    var buf: [256]u8 = undefined;
+    var found: ?exl3_proj.format.Codebook = null;
+    for (exl3_load.markers) |m| {
+        const full = try std.fmt.bufPrint(&buf, "{s}.{s}", .{ key, m.name });
+        const t = c.tensors.get(full) orelse continue;
+        if (found != null or t.dtype != .i32 or t.bytes != 4) return error.UnexpectedLlamaTensor;
+        const val = std.mem.readInt(u32, (t.buffer.contents() + t.offset)[0..4], .little);
+        if (val != m.value) return error.UnexpectedLlamaTensor;
+        found = switch (m.codebook) {
+            .inst3 => .inst3,
+            .mcg => .mcg,
+            .mul1 => .mul1,
+        };
+    }
+    return found orelse .inst3;
+}
+
+fn exl3Matrix(c: *const ck.Checkpoint, key: []const u8, n: usize, k: usize) !Dense {
+    if (k % 128 != 0 or n % 128 != 0) return error.UnexpectedLlamaTensor;
+    var buf: [256]u8 = undefined;
+    const tr = try c.get(try name(&buf, key, ".trellis"));
+    if (tr.dtype != .i16 or tr.rank != 3 or tr.offset % 2 != 0) return error.UnexpectedLlamaTensor;
+    if (tr.shape[0] != k / 16 or tr.shape[1] != n / 16 or tr.shape[2] % 8 != 0) return error.UnexpectedLlamaTensor;
+    const halves_usize = tr.shape[2] / 8;
+    if (halves_usize < 2 or halves_usize > 16) return error.UnexpectedLlamaTensor;
+    try requireAligned(tr, .i16, &.{ k / 16, n / 16, tr.shape[2] }, 2);
+    const has_suh = c.tensors.contains(try name(&buf, key, ".suh"));
+    const su_t = try c.get(try name(&buf, key, if (has_suh) ".suh" else ".su"));
+    const sv_t = try c.get(try name(&buf, key, if (has_suh) ".svh" else ".sv"));
+    if (has_suh) {
+        try requireAligned(su_t, .f16, &.{k}, 2);
+        try requireAligned(sv_t, .f16, &.{n}, 2);
+    } else {
+        try requireAligned(su_t, .i16, &.{k / 16}, 2);
+        try requireAligned(sv_t, .i16, &.{n / 16}, 2);
+    }
+    var bias_view: ?exl3_proj.View = null;
+    if (c.tensors.get(try name(&buf, key, ".bias"))) |bt| {
+        if (bt.dtype == .f16) {
+            try requireAligned(bt, .f16, &.{n}, 2);
+            bias_view = .{ .buffer = bt.buffer, .offset = bt.offset };
+        }
+    }
+    const mat: exl3_proj.Matrix = .{
+        .trellis = .{ .buffer = tr.buffer, .offset = tr.offset },
+        .suh = .{ .buffer = su_t.buffer, .offset = su_t.offset },
+        .svh = .{ .buffer = sv_t.buffer, .offset = sv_t.offset },
+        .bias = bias_view,
+        .k = k,
+        .n = n,
+        .width = .{ .halves = @intCast(halves_usize) },
+        .codebook = try exl3Codebook(c, key),
+        .suh_format = if (has_suh) .f16 else .packed_signs,
+        .svh_format = if (has_suh) .f16 else .packed_signs,
+    };
+    try mat.validate();
+    return .{ .buf = tr.buffer, .off = tr.offset, .n = n, .k = k, .exl3 = mat };
+}
+
+fn exl3OrDense(c: *const ck.Checkpoint, prefix: []const u8, suffix: []const u8, n: usize, k: usize) !Dense {
+    var key_buf: [256]u8 = undefined;
+    const key = try name(&key_buf, prefix, suffix);
+    var tr_buf: [256]u8 = undefined;
+    if (c.tensors.contains(try name(&tr_buf, key, ".trellis"))) return exl3Matrix(c, key, n, k);
+    var wbuf: [128]u8 = undefined;
+    return dense(c, prefix, try name(&wbuf, suffix, ".weight"), n, k);
+}
+
+/// Loads an EXL3 dense Llama/Qwen2 checkpoint: zero-copy Metal EXL3 projections + BF16 residuals/embeddings.
+pub fn loadExl3(gpa: std.mem.Allocator, c: *const ck.Checkpoint, f: *const cfg.Config) !Weights {
+    const h = f.hidden;
+    const embed = try dense(c, "model.", "embed_tokens.weight", f.vocab, h);
+    const head: Dense = blk: {
+        if (c.tensors.contains("lm_head.trellis")) break :blk try exl3Matrix(c, "lm_head", f.vocab, h);
+        if (f.tie_word_embeddings and !c.tensors.contains("lm_head.weight")) break :blk embed;
+        break :blk try dense(c, "", "lm_head.weight", f.vocab, h);
+    };
+    var w = Weights{
+        .embed = embed,
+        .head = head,
+        .norm = try norm(c, h, "model.", "norm.weight"),
+        .layers = try gpa.alloc(Layer, f.layers),
+    };
+    errdefer w.deinit(gpa);
+    for (w.layers, 0..) |*l, i| {
+        var pb: [64]u8 = undefined;
+        const p = try std.fmt.bufPrint(&pb, "model.layers.{d}.", .{i});
+        var ab: [96]u8 = undefined;
+        const a = try name(&ab, p, "self_attn.");
+        var mb: [96]u8 = undefined;
+        const m = try name(&mb, p, "mlp.");
+        const q = try exl3OrDense(c, a, "q_proj", f.queryWidth(), h);
+        const k = try exl3OrDense(c, a, "k_proj", f.kvWidth(), h);
+        const v = try exl3OrDense(c, a, "v_proj", f.kvWidth(), h);
+        const q_f16 = q.exl3 != null and q.exl3.?.bias != null;
+        const k_f16 = k.exl3 != null and k.exl3.?.bias != null;
+        const v_f16 = v.exl3 != null and v.exl3.?.bias != null;
+        if ((q_f16 or k_f16 or v_f16) and !(q_f16 and k_f16 and v_f16)) return error.UnexpectedLlamaTensor;
+        const qb = if (q_f16) null else try optBias(c, f.queryWidth(), a, "q_proj.bias", f.attention_bias);
+        const kb = if (q_f16) null else try optBias(c, f.kvWidth(), a, "k_proj.bias", qb != null);
+        const vb = if (q_f16) null else try optBias(c, f.kvWidth(), a, "v_proj.bias", qb != null);
+        l.* = .{
+            .input_norm = try norm(c, h, p, "input_layernorm.weight"),
+            .post_norm = try norm(c, h, p, "post_attention_layernorm.weight"),
+            .attn = .{
+                .q = q,
+                .k = k,
+                .v = v,
+                .o = try exl3OrDense(c, a, "o_proj", h, f.queryWidth()),
+                .q_bias = qb,
+                .k_bias = kb,
+                .v_bias = vb,
+            },
+            .mlp = .{
+                .gate = try exl3OrDense(c, m, "gate_proj", f.intermediate, h),
+                .up = try exl3OrDense(c, m, "up_proj", f.intermediate, h),
+                .down = try exl3OrDense(c, m, "down_proj", h, f.intermediate),
+            },
+        };
+    }
+    return w;
+}
+
 pub fn load(gpa: std.mem.Allocator, c: *const ck.Checkpoint, f: *const cfg.Config) !Weights {
     const h = f.hidden;
+    const embed = try dense(c, "model.", "embed_tokens.weight", f.vocab, h);
+    const head: Dense = if (f.tie_word_embeddings and !c.tensors.contains("lm_head.weight"))
+        embed
+    else
+        try dense(c, "", "lm_head.weight", f.vocab, h);
     var w = Weights{
-        .embed = try dense(c, "model.", "embed_tokens.weight", f.vocab, h),
-        .head = try dense(c, "", "lm_head.weight", f.vocab, h),
+        .embed = embed,
+        .head = head,
         .norm = try norm(c, h, "model.", "norm.weight"),
         .layers = try gpa.alloc(Layer, f.layers),
     };
@@ -233,6 +373,9 @@ pub fn load(gpa: std.mem.Allocator, c: *const ck.Checkpoint, f: *const cfg.Confi
         var mb: [96]u8 = undefined;
         const m = try name(&mb, p, "mlp.");
         const proj = Proj{ .c = c, .weights = f.weights };
+        const qb = if (f.attention_bias) try optBias(c, f.queryWidth(), a, "q_proj.bias", true) else null;
+        const kb = if (qb != null) try optBias(c, f.kvWidth(), a, "k_proj.bias", true) else null;
+        const vb = if (qb != null) try optBias(c, f.kvWidth(), a, "v_proj.bias", true) else null;
         l.* = .{
             .input_norm = try norm(c, h, p, "input_layernorm.weight"),
             .post_norm = try norm(c, h, p, "post_attention_layernorm.weight"),
@@ -241,6 +384,9 @@ pub fn load(gpa: std.mem.Allocator, c: *const ck.Checkpoint, f: *const cfg.Confi
                 .k = try proj.get(a, "k_proj", f.kvWidth(), h),
                 .v = try proj.get(a, "v_proj", f.kvWidth(), h),
                 .o = try proj.get(a, "o_proj", h, f.queryWidth()),
+                .q_bias = qb,
+                .k_bias = kb,
+                .v_bias = vb,
             },
             .mlp = .{
                 .gate = try proj.get(m, "gate_proj", f.intermediate, h),

@@ -83,6 +83,8 @@ pub const core_tile_qmm = @embedFile("core/tile_qmm.metal") ++ @embedFile("core/
 pub const core_exl3_projection = @embedFile("core/exl3_projection.metal");
 /// The EXL3 projection with its 2-16 row bodies and the gate/up pair's SwiGLU (`core/exl3_rows.metal`).
 pub const core_exl3_rows = core_exl3_projection ++ @embedFile("core/exl3_rows.metal");
+/// Native EXL3 quantizer Metal kernels (FWHT, factored 65,536-state Viterbi, LDLQ update).
+pub const exl3_quant = @import("exl3_quant/sources.zig");
 pub const core_exlr8_projection = @embedFile("core/exlr8_projection.metal");
 pub const core_exlr8_dense = @embedFile("core/exlr8_dense.metal");
 pub const core_exlr8_prompt = @embedFile("core/exlr8_prompt.metal");
@@ -364,6 +366,8 @@ pub const core_weight_only = @embedFile("core/weight_only.metal");
 pub const core_hc_activation_body = @embedFile("core/hc_activation.h");
 pub const core_hc_activation = @embedFile("core/hc_activation.metal");
 pub const core_hc_pointwise = @embedFile("core/hc_pointwise.metal");
+/// Qwen4 MoE router, top-k softmax, shared gate, BF16 stacked experts, and weighted combine.
+pub const qwen4_moe = @embedFile("qwen4/moe.metal");
 
 pub const lfm2_prompt_masked = @import("lfm2/prompt_masked.zig");
 

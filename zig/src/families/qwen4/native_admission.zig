@@ -35,9 +35,30 @@ pub const Plan = struct {
         const rows = @min(@as(usize, 128), try std.math.mul(usize, o.window, o.streams));
         // Temporary tensors are bounded for one layer; finishLayer reuses them only after its residual write.
         var columns = try std.math.mul(usize, c.wide(), 64);
-        for ([_]usize{ c.intermediate, c.lowrank, c.ple_dim, c.valueWidth(), c.convWidth(), g.projectionWidth() }) |n| columns = try std.math.add(usize, columns, try std.math.mul(usize, n, 8));
+        const mlp_w = if (c.is_moe) @max(c.moe_intermediate, c.shared_intermediate) else c.intermediate;
+        for ([_]usize{ mlp_w, c.lowrank, c.ple_dim, c.valueWidth(), c.convWidth(), g.projectionWidth() }) |n| columns = try std.math.add(usize, columns, try std.math.mul(usize, n, 8));
         columns = try std.math.add(usize, columns, c.vocab);
         var scratch = try std.math.mul(usize, try std.math.mul(usize, rows, columns), 2);
+        if (c.is_moe) {
+            const pairs = try std.math.mul(usize, rows, c.num_experts_per_tok);
+            const route_b = try std.math.add(usize, try std.math.mul(usize, try std.math.mul(usize, rows, c.num_experts), 4), try std.math.mul(usize, pairs, 8));
+            const exp_b = try std.math.add(usize, try std.math.mul(usize, try std.math.mul(usize, pairs, c.moe_intermediate), 6), try std.math.mul(usize, try std.math.mul(usize, pairs, c.hidden), 2));
+            const sh_b = try std.math.mul(usize, try std.math.mul(usize, rows, try std.math.add(usize, try std.math.mul(usize, c.shared_intermediate, 3), c.hidden)), 2);
+            const moe_b = try std.math.add(usize, try std.math.add(usize, route_b, exp_b), try std.math.add(usize, sh_b, 4096));
+            scratch = try std.math.add(usize, scratch, moe_b);
+        }
+        if (c.quant.mode == .exl3) {
+            const max_k = @max(c.wide(), @max(c.valueWidth(), c.heads * c.head_dim));
+            const max_n = @max(c.vocab, @max(c.wide(), @max(c.convWidth(), 2 * c.heads * c.head_dim)));
+            var ex_b = try std.math.add(usize, try std.math.mul(usize, try std.math.mul(usize, rows, max_k), 2), try std.math.mul(usize, try std.math.mul(usize, rows, max_n), 4));
+            if (c.is_moe) {
+                const pairs = try std.math.mul(usize, rows, c.num_experts_per_tok);
+                const ek = @max(c.hidden, c.moe_intermediate);
+                const moe_ex = try std.math.add(usize, try std.math.mul(usize, try std.math.mul(usize, pairs, ek), 2), try std.math.mul(usize, try std.math.mul(usize, pairs, ek), 4));
+                ex_b = @max(ex_b, moe_ex);
+            }
+            scratch = try std.math.add(usize, scratch, try std.math.add(usize, ex_b, 4096));
+        }
         if (c.ple_count > 0) {
             const tail = try std.math.mul(usize, c.ple_conv - 1, c.ngram);
             const count = try std.math.mul(usize, try std.math.mul(usize, @min(o.streams, rows), tail), c.wide());
@@ -58,7 +79,14 @@ pub const Plan = struct {
         const indexed = for (c.kinds[0..c.layers]) |kind| {
             if (kind == .indexed_attention) break true;
         } else false;
-        const auxiliary: usize = if (indexed) try std.math.mul(usize, 3 + c.rotary / 2, 4) else 0;
+        var auxiliary: usize = if (indexed) try std.math.mul(usize, 3 + c.rotary / 2, 4) else 0;
+        if (c.quant.mode == .exl3) {
+            auxiliary = try std.math.add(usize, auxiliary, 3 * 65536 * 2);
+            if (c.is_moe) {
+                const desc_bytes = try std.math.mul(usize, try std.math.mul(usize, c.layers, 3), try std.math.mul(usize, c.num_experts, 72));
+                auxiliary = try std.math.add(usize, auxiliary, desc_bytes);
+            }
+        }
         const total = try std.math.add(u64, auxiliary, try std.math.add(u64, weights, try std.math.add(u64, scratch, slots)));
         if (total > o.budget) return error.Qwen4PathDoesNotFit;
         return .{ .rows = rows, .scratch = scratch, .state = state, .last_logits = logits, .auxiliary = auxiliary, .weights = weights, .device = total };

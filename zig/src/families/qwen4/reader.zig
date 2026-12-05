@@ -11,6 +11,7 @@ pub const Reader = struct {
     checkpoint: checkpoint.Checkpoint,
     header: st.Header,
     namespace: weights.Namespace,
+    ple_sharding: weights.PleSharding = .single,
     stats: weights.Stats,
 
     pub fn open(a: std.mem.Allocator, io: std.Io, dir: []const u8, c: *const cfg.Config, p: *cfg.Problem) !Reader {
@@ -28,8 +29,9 @@ pub const Reader = struct {
         }
         const ns = try namespace(header, p);
         try normPolicy(ns, c, p);
+        const ple_sharding = weights.pleSharding(header);
         const stats = try weights.admit(a, c, ns, header, p);
-        var out: Reader = .{ .a = a, .checkpoint = ck, .header = header, .namespace = ns, .stats = stats };
+        var out: Reader = .{ .a = a, .checkpoint = ck, .header = header, .namespace = ns, .ple_sharding = ple_sharding, .stats = stats };
         transferred = true;
         errdefer out.close();
         try out.constants(c, p);
@@ -51,6 +53,12 @@ pub const Reader = struct {
                 const t = try r.get(name);
                 const value: f32 = @bitCast(std.mem.readInt(u32, t.bytes[0..4], .little));
                 if (!std.math.isFinite(value)) return p.reject(name);
+            } else if (c.quant.mode == .exl3 and std.mem.endsWith(u8, name, ".mul1")) {
+                const t = try r.get(name);
+                if (t.bytes.len != 4 or std.mem.readInt(u32, t.bytes[0..4], .little) != 0x83DCD12D) return p.reject(name);
+            } else if (c.quant.mode == .exl3 and std.mem.endsWith(u8, name, ".mcg")) {
+                const t = try r.get(name);
+                if (t.bytes.len != 4 or std.mem.readInt(u32, t.bytes[0..4], .little) != 0xCBAC1FED) return p.reject(name);
             }
         }
         var ordinal: usize = 0;

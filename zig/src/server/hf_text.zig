@@ -134,7 +134,10 @@ pub const HfText = struct {
                 return error.Load;
             };
             t.overridden = true;
-        } else try t.readTemplates(io, a, dir, config);
+        } else {
+            try t.readTemplates(io, a, dir, config);
+            if (t.source.len == 0 and !std.mem.eql(u8, read, dir)) try t.readTemplates(io, a, read, readJson(io, a, read, "tokenizer_config.json"));
+        }
         if (template_override == null) t.source = @import("hf_text_parse.zig").builtIn(model_config, t.source) orelse t.source;
         // DeepSeek-V4.x releases ship encoding.py, not Jinja: a checkpoint's Jinja is a third party's (--chat-template)
         if (t.native_deepseek) {
@@ -149,7 +152,7 @@ pub const HfText = struct {
             problem.* = try std.fmt.allocPrint(pa, "invalid checkpoint EOS ({s})", .{@errorName(e)});
             return error.Load;
         };
-        try t.readPostProcessor(io, a, dir);
+        try t.readPostProcessor(io, a, read);
         if (t.source.len > 0) {
             var diag: template.Diag = .{};
             defer if (diag.msg.len > 0) gpa.free(diag.msg);

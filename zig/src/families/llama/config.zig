@@ -20,8 +20,8 @@ pub const Error = error{
 /// What a qualified checkpoint was checked for: served on its own, or drafting for a served one.
 pub const Role = enum { served, drafter };
 
-/// The projections' storage: bf16, compressed-tensors int4 g32, or TFQ5 (1.5..5.0 bpw Gaussian Trellis).
-pub const Weights = enum { bf16, int4_g32, tfq5 };
+/// The projections' storage: bf16, compressed-tensors int4 g32, TFQ5, or EXL3 (1.5..8.0 bpw Trellis).
+pub const Weights = enum { bf16, int4_g32, tfq5, exl3 };
 
 /// Smooth Llama-3 RoPE scaling parameters (HF `rope_type: "llama3"`).
 pub const Llama3Rope = struct {
@@ -31,21 +31,10 @@ pub const Llama3Rope = struct {
     original_max_position_embeddings: f64,
 };
 
-/// Admission record for any geometry-validated TFQ5 dense Llama or Qwen2 checkpoint.
-pub const tfq5_qualified: Qualified = .{
-    .name = "TFQ5-Dense",
-    .role = .served,
-    .weights = .tfq5,
-    .drafted = false,
-    .hidden = 0,
-    .intermediate = 0,
-    .layers = 0,
-    .heads = 0,
-    .kv_heads = 0,
-    .vocab = 0,
-    .theta = 0,
-    .context = 0,
-};
+/// Admission records for geometry-validated TFQ5, EXL3, and BF16 Qwen2 checkpoints.
+pub const tfq5_qualified: Qualified = .{ .name = "TFQ5-Dense", .role = .served, .weights = .tfq5, .drafted = false, .hidden = 0, .intermediate = 0, .layers = 0, .heads = 0, .kv_heads = 0, .vocab = 0, .theta = 0, .context = 0 };
+pub const exl3_qualified: Qualified = .{ .name = "EXL3-Dense", .role = .served, .weights = .exl3, .drafted = false, .hidden = 0, .intermediate = 0, .layers = 0, .heads = 0, .kv_heads = 0, .vocab = 0, .theta = 0, .context = 0 };
+pub const qwen2_bf16_qualified: Qualified = .{ .name = "Qwen2-BF16", .role = .served, .weights = .bf16, .drafted = false, .hidden = 0, .intermediate = 0, .layers = 0, .heads = 0, .kv_heads = 0, .vocab = 0, .theta = 0, .context = 0 };
 
 /// A checkpoint checked on the device, by the geometry and weights its config names.
 pub const Qualified = struct {
@@ -90,6 +79,7 @@ pub const Config = struct {
     theta: f64,
     context: usize,
     weights: Weights = .bf16,
+    is_qwen2: bool = false,
     tie_word_embeddings: bool = false,
     attention_bias: bool = false,
     llama3_rope: ?Llama3Rope = null,
@@ -101,7 +91,14 @@ pub const Config = struct {
         defer gpa.free(path);
         const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 22));
         defer gpa.free(bytes);
-        const c = if (hasTfq5Dense(gpa, io, dir)) try parseTfq5(gpa, bytes) else try parse(gpa, bytes);
+        const c = if (hasTfq5Dense(gpa, io, dir))
+            try parseTfq5(gpa, bytes)
+        else if (hasExl3Config(gpa, bytes))
+            try parseExl3(gpa, bytes)
+        else if (isQwen2Config(gpa, bytes))
+            try parseQwen2Bf16(gpa, bytes)
+        else
+            try parse(gpa, bytes);
         _ = try c.qualification();
         return c;
     }
@@ -109,6 +106,8 @@ pub const Config = struct {
     /// The qualified checkpoint this config names.
     pub fn qualification(c: Config) Error!*const Qualified {
         if (c.weights == .tfq5) return &tfq5_qualified;
+        if (c.weights == .exl3) return &exl3_qualified;
+        if (c.is_qwen2 and c.weights == .bf16) return &qwen2_bf16_qualified;
         for (&qualified) |*q| {
             if (c.weights == q.weights and c.hidden == q.hidden and c.intermediate == q.intermediate and c.layers == q.layers and c.heads == q.heads and
                 c.kv_heads == q.kv_heads and c.vocab == q.vocab and c.theta == q.theta and c.context == q.context) return q;
@@ -339,14 +338,52 @@ fn parseTfq5Rotary(o: std.json.ObjectMap) Error!?Llama3Rope {
     };
 }
 
+/// Returns true when `config.json` bytes declare `quantization_config.quant_method == "exl3"`.
+pub fn hasExl3Config(gpa: std.mem.Allocator, bytes: []const u8) bool {
+    const parsed = std.json.parseFromSlice(std.json.Value, gpa, bytes, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const qv = parsed.value.object.get("quantization_config") orelse return false;
+    if (qv != .object) return false;
+    const mv = qv.object.get("quant_method") orelse return false;
+    return mv == .string and std.ascii.eqlIgnoreCase(mv.string, "exl3");
+}
+
+/// Returns true when `config.json` bytes describe an unquantized `qwen2` checkpoint.
+pub fn isQwen2Config(gpa: std.mem.Allocator, bytes: []const u8) bool {
+    const parsed = std.json.parseFromSlice(std.json.Value, gpa, bytes, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const root = parsed.value.object;
+    return isString(root.get("model_type"), "qwen2") and root.get("quantization_config") == null and root.get("quantization") == null;
+}
+
 /// Parses a dense TFQ5 `llama` or `qwen2` config (allowing llama3 RoPE, tied embeddings, and QKV attention bias).
 pub fn parseTfq5(gpa: std.mem.Allocator, bytes: []const u8) Error!Config {
+    return parseDense(gpa, bytes, .tfq5);
+}
+
+/// Parses an EXL3 `llama` or `qwen2` config (allowing llama3 RoPE, tied embeddings, and QKV attention bias).
+pub fn parseExl3(gpa: std.mem.Allocator, bytes: []const u8) Error!Config {
+    return parseDense(gpa, bytes, .exl3);
+}
+
+/// Parses a BF16 `qwen2` config (allowing tied embeddings and QKV attention bias).
+pub fn parseQwen2Bf16(gpa: std.mem.Allocator, bytes: []const u8) Error!Config {
+    return parseDense(gpa, bytes, .bf16);
+}
+
+fn parseDense(gpa: std.mem.Allocator, bytes: []const u8, weights: Weights) Error!Config {
     const parsed = try std.json.parseFromSlice(std.json.Value, gpa, bytes, .{});
     defer parsed.deinit();
     const root = try object(parsed.value);
     const is_llama = isString(root.get("model_type"), "llama");
     const is_qwen2 = isString(root.get("model_type"), "qwen2");
-    if (!is_llama and !is_qwen2) return error.BadLlamaConfig;
+    if (weights == .bf16) {
+        if (!is_qwen2) return error.BadLlamaConfig;
+        for ([_][]const u8{ "torch_dtype", "dtype" }) |key| if (root.get(key)) |d| if (!isString(d, "bfloat16")) return error.UnsupportedLlamaPrecision;
+        if (root.get("quantization") != null or root.get("quantization_config") != null) return error.UnsupportedLlamaPrecision;
+    } else if (!is_llama and !is_qwen2) return error.BadLlamaConfig;
     if (isTrue(root, "mlp_bias")) return error.UnsupportedLlamaGeometry;
     if (root.get("hidden_act")) |act| if (!isString(act, "silu")) return error.UnsupportedLlamaGeometry;
     const attn_bias = if (root.get("attention_bias")) |v| (v == .bool and v.bool) else is_qwen2;
@@ -360,7 +397,8 @@ pub fn parseTfq5(gpa: std.mem.Allocator, bytes: []const u8) Error!Config {
         .eps = @floatCast(try number(root.get("rms_norm_eps") orelse return error.BadLlamaConfig)),
         .theta = try number(root.get("rope_theta") orelse .{ .float = 10000.0 }),
         .context = 0,
-        .weights = .tfq5,
+        .weights = weights,
+        .is_qwen2 = is_qwen2,
         .tie_word_embeddings = isTrue(root, "tie_word_embeddings"),
         .attention_bias = attn_bias,
         .llama3_rope = try parseTfq5Rotary(root),
@@ -370,7 +408,8 @@ pub fn parseTfq5(gpa: std.mem.Allocator, bytes: []const u8) Error!Config {
     c.kv_heads = @intCast(kv_heads);
     if (try integerOr(root, "head_dim", @intCast(c.hidden / c.heads)) != head_dim) return error.UnsupportedLlamaGeometry;
     if (c.heads % c.kv_heads != 0 or c.group() > max_group) return error.UnsupportedLlamaGeometry;
-    if (c.hidden % 256 != 0 or c.intermediate % 128 != 0 or c.layers > max_layers) return error.UnsupportedLlamaGeometry;
+    const inter_align: usize = if (weights == .bf16) 256 else 128;
+    if (c.hidden % 256 != 0 or c.intermediate % inter_align != 0 or c.layers > max_layers) return error.UnsupportedLlamaGeometry;
     if (!(c.eps > 0) or !(c.theta > 0)) return error.BadLlamaConfig;
     const context = try integer(root, "max_position_embeddings");
     if (context < 1 or context > 1 << 20) return error.BadLlamaContext;
@@ -535,4 +574,18 @@ test "RoPE's inverse frequencies: 1 at the first pair, falling to theta^-(1 - 1/
     try std.testing.expectEqual(@as(f32, 1), f[0]);
     try std.testing.expect(f[1] < 1 and f[63] > 0 and f[63] < f[62]);
     try std.testing.expectApproxEqRel(@as(f32, @floatCast(std.math.pow(f64, 120000000.0, -126.0 / 128.0))), f[63], 1e-6);
+}
+
+test "Qwen2 BF16 and EXL3 configs parse and qualify with tied embeddings and attention bias" {
+    const gpa = std.testing.allocator;
+    const qwen2_bf16 = "{\"model_type\":\"qwen2\",\"torch_dtype\":\"bfloat16\",\"hidden_act\":\"silu\",\"hidden_size\":1536,\"intermediate_size\":8960,\"num_hidden_layers\":28,\"num_attention_heads\":12,\"num_key_value_heads\":2,\"vocab_size\":151936,\"rms_norm_eps\":1e-6,\"rope_theta\":1000000.0,\"max_position_embeddings\":32768,\"tie_word_embeddings\":true,\"eos_token_id\":151645}";
+    try std.testing.expect(isQwen2Config(gpa, qwen2_bf16) and !hasExl3Config(gpa, qwen2_bf16));
+    const qb = try parseQwen2Bf16(gpa, qwen2_bf16);
+    try std.testing.expect(qb.is_qwen2 and qb.tie_word_embeddings and qb.attention_bias and qb.weights == .bf16);
+    try std.testing.expectEqualStrings("Qwen2-BF16", (try qb.qualification()).name);
+    const qwen2_exl3 = "{\"model_type\":\"qwen2\",\"torch_dtype\":\"bfloat16\",\"hidden_act\":\"silu\",\"hidden_size\":1536,\"intermediate_size\":8960,\"num_hidden_layers\":28,\"num_attention_heads\":12,\"num_key_value_heads\":2,\"vocab_size\":151936,\"rms_norm_eps\":1e-6,\"rope_theta\":1000000.0,\"max_position_embeddings\":32768,\"tie_word_embeddings\":true,\"eos_token_id\":151645,\"quantization_config\":{\"quant_method\":\"exl3\",\"bits\":4.0}}";
+    try std.testing.expect(hasExl3Config(gpa, qwen2_exl3) and !isQwen2Config(gpa, qwen2_exl3));
+    const qe = try parseExl3(gpa, qwen2_exl3);
+    try std.testing.expect(qe.weights == .exl3 and qe.attention_bias and qe.tie_word_embeddings);
+    try std.testing.expectEqualStrings("EXL3-Dense", (try qe.qualification()).name);
 }

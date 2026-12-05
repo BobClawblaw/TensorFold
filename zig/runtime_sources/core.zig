@@ -17,9 +17,11 @@ pub fn add(s: *Set, device: mtl.Device) !void {
     try s.rawFrom("core", "hc-activation", &.{ ks.core_weight_only_body, ks.core_hc_activation_body, ks.core_hc_activation }, try hc_activation.source(s.a, ks.core_weight_only_body, ks.core_hc_activation_body, ks.core_hc_activation, false));
     const hc_pointwise = @import("../src/core/hc_pointwise_metal_impl.zig").Adapter(@import("../src/core/hc_pointwise.zig"), mtl);
     try s.rawFrom("core", "hc-pointwise", &.{ ks.core_weight_only_body, ks.core_hc_activation_body, ks.core_hc_pointwise }, try hc_pointwise.source(s.a, ks.core_weight_only_body, ks.core_hc_activation_body, ks.core_hc_pointwise, false));
+    try s.raw("qwen4", "moe", ks.qwen4_moe);
 
     try s.fragmentsFrom("core", "exlr8-prompt", &.{ ks.core_exlr8_projection, ks.core_exlr8_prompt }, ks.core_exlr8_projection ++ ks.core_exlr8_prompt);
     try s.fragmentsFrom("core", "exlr8-dense-prompt", &.{ ks.core_exlr8_dense, ks.core_exlr8_dense_prompt }, ks.core_exlr8_dense ++ ks.core_exlr8_dense_prompt);
+    try s.rawFrom("core", "exl3-quant", &.{ ks.exl3_quant.fwht, ks.exl3_quant.viterbi, ks.exl3_quant.viterbi_fast, ks.exl3_quant.ldlq_update }, ks.exl3_quant.all);
     for ([_]u32{ 13, 15 }) |gen| try s.rawFrom("core", "tile-qmm", &.{ks.core_tile_qmm}, @import("../src/core/tile_qmm.zig").source(gen));
     for ([_]u8{ 2, 3, 4, 5, 6, 8 }) |bits| for ([_]u16{ 32, 64, 128 }) |group| {
         for ([_]bool{ false, true }) |float_out| for (std.enums.values(affine.Glu)) |glu|

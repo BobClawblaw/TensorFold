@@ -13,6 +13,7 @@ pub fn hold(h: anytype) !void {
         try list.append(h.gpa, s.tables);
         for (s.buffers.items) |buf| try list.append(h.gpa, buf);
     }
+    if (m.exl3_pipes) |*p| try list.append(h.gpa, p.lut);
     try list.append(h.gpa, m.inv);
     try mtl.resident.fields.append(h.gpa, &list, &h.metal.scratch);
     try mtl.resident.fields.append(h.gpa, &list, &h.metal.prompt);

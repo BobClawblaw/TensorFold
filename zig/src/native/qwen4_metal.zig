@@ -54,6 +54,19 @@ const P = struct {
     }
 };
 pub const Native = F.native_host.Host(P, Api, L);
+
+/// Returns true when `dir` is a Qwen4 MoE (`qwen4_moe`/`qwen4_moe_text`) checkpoint in BF16 or EXL3 format.
+pub fn ownsQwen4Moe(a: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
+    const path = std.fs.path.join(a, &.{ dir, "config.json" }) catch return false;
+    defer a.free(path);
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 24)) catch return false;
+    defer a.free(bytes);
+    var p: F.Problem = .{};
+    var c = F.config.parse(a, bytes, &p) catch return false;
+    defer c.deinit();
+    return c.is_moe and (c.quant.mode == .bf16 or c.quant.mode == .exl3);
+}
+
 pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: Api.Open, problem: *[]const u8) !?Api.Opened {
     if (try o.slideRefusal(a, "Macs")) |why| {
         problem.* = why;

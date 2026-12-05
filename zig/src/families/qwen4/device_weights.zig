@@ -17,11 +17,34 @@ pub fn centeredNorm(name: []const u8) bool {
 pub fn Placed(comptime B: type) type {
     return struct {
         const Self = @This();
+        pub const Exl3Meta = struct {
+            k: usize,
+            n: usize,
+            halves: u16,
+            codebook: u8,
+            suh_packed: bool = false,
+            has_bias: bool = false,
+            trellis_off: usize = 0,
+            suh_off: usize = 0,
+            svh_off: usize = 0,
+            bias_off: usize = 0,
+        };
         pub const Matrix = struct {
             weight: B.Buffer,
             scales: B.Buffer,
             biases: B.Buffer,
+            extra: ?B.Buffer = null,
             params: wo.Params,
+            exl3: ?Exl3Meta = null,
+        };
+        pub const Experts = union(enum) {
+            bf16_stacked: struct { gate_up: B.Buffer, down: B.Buffer },
+            exl3_slab: struct {
+                slab: B.Buffer,
+                gate: []const Exl3Meta,
+                up: []const Exl3Meta,
+                down: []const Exl3Meta,
+            },
         };
         a: std.mem.Allocator,
         storage: std.heap.ArenaAllocator,
@@ -30,6 +53,7 @@ pub fn Placed(comptime B: type) type {
         c: *const cfg.Config,
         matrices: std.StringHashMapUnmanaged(Matrix) = .empty,
         vectors: std.StringHashMapUnmanaged(B.Buffer) = .empty,
+        experts: std.StringHashMapUnmanaged(Experts) = .empty,
         allocations: std.ArrayList(B.Buffer) = .empty,
         dummy: B.Buffer = undefined,
         bytes: u64 = 0,
@@ -38,7 +62,7 @@ pub fn Placed(comptime B: type) type {
             var out: Self = .{ .a = a, .storage = .init(a), .backend = undefined, .reader = reader, .c = c };
             defer out.storage.deinit();
             try out.addBytes(4);
-            try schema.walk(c, reader.namespace, &out, problem);
+            try schema.walkWith(c, reader.namespace, reader.ple_sharding, &out, problem);
             return out.bytes;
         }
         pub fn open(a: std.mem.Allocator, backend: *B, reader: *Reader, c: *const cfg.Config, budget: u64, problem: *cfg.Problem) !Self {
@@ -46,13 +70,13 @@ pub fn Placed(comptime B: type) type {
             errdefer out.drop();
             // The whole path is counted before the first device allocation, including widened scalar vectors.
             try out.addBytes(4);
-            try schema.walk(c, reader.namespace, &out, problem);
+            try schema.walkWith(c, reader.namespace, reader.ple_sharding, &out, problem);
             if (out.bytes > budget) return error.Qwen4WeightsDoNotFit;
             const expected = out.bytes;
             out.bytes = 0;
             out.dry = false;
             out.dummy = try out.put(&.{ 0, 0, 0, 0 });
-            try schema.walk(c, reader.namespace, &out, problem);
+            try schema.walkWith(c, reader.namespace, reader.ple_sharding, &out, problem);
             if (out.bytes != expected) return error.Qwen4PlacementChanged;
             return out;
         }
@@ -78,8 +102,109 @@ pub fn Placed(comptime B: type) type {
             }
             return self.put(t.bytes);
         }
+        fn align16(v: usize) !usize {
+            return (try std.math.add(usize, v, 15)) & ~@as(usize, 15);
+        }
+        fn packExl3Slice(self: *Self, dst: ?[]u8, off: *usize, name: []const u8, tail: []const u8) !usize {
+            const t = try self.tensor(name, tail);
+            const at = try align16(off.*);
+            const end = try std.math.add(usize, at, t.bytes.len);
+            if (dst) |buf| @memcpy(buf[at..end], t.bytes);
+            off.* = end;
+            return at;
+        }
+        fn packExl3Entry(self: *Self, dst: ?[]u8, off: *usize, prefix: []const u8, n: usize, k: usize) !Exl3Meta {
+            var prob: cfg.Problem = .{};
+            const info = try schema.exl3Info(prefix, n, k, self.reader.header, &prob);
+            const t_off = try self.packExl3Slice(dst, off, prefix, "trellis");
+            const su_off = try self.packExl3Slice(dst, off, prefix, if (info.suh_packed) "su" else "suh");
+            const sv_off = try self.packExl3Slice(dst, off, prefix, if (info.suh_packed) "sv" else "svh");
+            const b_off = if (info.has_bias) try self.packExl3Slice(dst, off, prefix, "bias") else 0;
+            return .{
+                .k = k,
+                .n = n,
+                .halves = info.halves,
+                .codebook = info.codebook,
+                .suh_packed = info.suh_packed,
+                .has_bias = info.has_bias,
+                .trellis_off = t_off,
+                .suh_off = su_off,
+                .svh_off = sv_off,
+                .bias_off = b_off,
+            };
+        }
+        fn takeExperts(self: *Self, name: []const u8, ne: usize, inter: usize, hidden: usize) !void {
+            const mem = self.storage.allocator();
+            const layout = schema.expertLayout(name, self.reader.header) orelse return error.Qwen4MissingExperts;
+            var b: [320]u8 = undefined;
+            switch (layout) {
+                .stacked_bf16, .stacked_bf16_weight => {
+                    const sfx: []const u8 = if (layout == .stacked_bf16) "" else ".weight";
+                    const gu_t = try self.reader.get(try std.fmt.bufPrint(&b, "{s}.gate_up_proj{s}", .{ name, sfx }));
+                    const dn_t = try self.reader.get(try std.fmt.bufPrint(&b, "{s}.down_proj{s}", .{ name, sfx }));
+                    if (self.dry) {
+                        try self.addBytes(gu_t.bytes.len);
+                        try self.addBytes(dn_t.bytes.len);
+                        return;
+                    }
+                    const gu_buf = try self.put(gu_t.bytes);
+                    const dn_buf = try self.put(dn_t.bytes);
+                    try self.experts.put(mem, try mem.dupe(u8, name), .{ .bf16_stacked = .{ .gate_up = gu_buf, .down = dn_buf } });
+                },
+                .per_expert_exl3 => {
+                    var total: usize = 0;
+                    for (0..ne) |ei| {
+                        _ = try self.packExl3Entry(null, &total, try std.fmt.bufPrint(&b, "{s}.{d}.gate_proj", .{ name, ei }), inter, hidden);
+                        _ = try self.packExl3Entry(null, &total, try std.fmt.bufPrint(&b, "{s}.{d}.up_proj", .{ name, ei }), inter, hidden);
+                        _ = try self.packExl3Entry(null, &total, try std.fmt.bufPrint(&b, "{s}.{d}.down_proj", .{ name, ei }), hidden, inter);
+                    }
+                    if (self.dry) return self.addBytes(total);
+                    const host_slab = try self.a.alloc(u8, total);
+                    defer self.a.free(host_slab);
+                    @memset(host_slab, 0);
+                    const gate_m = try mem.alloc(Exl3Meta, ne);
+                    const up_m = try mem.alloc(Exl3Meta, ne);
+                    const down_m = try mem.alloc(Exl3Meta, ne);
+                    var off: usize = 0;
+                    for (0..ne) |ei| {
+                        gate_m[ei] = try self.packExl3Entry(host_slab, &off, try std.fmt.bufPrint(&b, "{s}.{d}.gate_proj", .{ name, ei }), inter, hidden);
+                        up_m[ei] = try self.packExl3Entry(host_slab, &off, try std.fmt.bufPrint(&b, "{s}.{d}.up_proj", .{ name, ei }), inter, hidden);
+                        down_m[ei] = try self.packExl3Entry(host_slab, &off, try std.fmt.bufPrint(&b, "{s}.{d}.down_proj", .{ name, ei }), hidden, inter);
+                    }
+                    const slab = try self.put(host_slab);
+                    try self.experts.put(mem, try mem.dupe(u8, name), .{ .exl3_slab = .{ .slab = slab, .gate = gate_m, .up = up_m, .down = down_m } });
+                },
+                .per_expert_bf16 => {
+                    const gu_row = try std.math.mul(usize, try std.math.mul(usize, inter, hidden), 2);
+                    const gu_bytes = try std.math.mul(usize, ne, try std.math.mul(usize, 2, gu_row));
+                    const dn_row = try std.math.mul(usize, try std.math.mul(usize, hidden, inter), 2);
+                    const dn_bytes = try std.math.mul(usize, ne, dn_row);
+                    if (self.dry) {
+                        try self.addBytes(gu_bytes);
+                        try self.addBytes(dn_bytes);
+                        return;
+                    }
+                    const gu_host = try self.a.alloc(u8, gu_bytes);
+                    defer self.a.free(gu_host);
+                    const dn_host = try self.a.alloc(u8, dn_bytes);
+                    defer self.a.free(dn_host);
+                    for (0..ne) |ei| {
+                        const gt = try self.reader.get(try std.fmt.bufPrint(&b, "{s}.{d}.gate_proj.weight", .{ name, ei }));
+                        const ut = try self.reader.get(try std.fmt.bufPrint(&b, "{s}.{d}.up_proj.weight", .{ name, ei }));
+                        const dt = try self.reader.get(try std.fmt.bufPrint(&b, "{s}.{d}.down_proj.weight", .{ name, ei }));
+                        @memcpy(gu_host[ei * 2 * gu_row ..][0..gu_row], gt.bytes);
+                        @memcpy(gu_host[ei * 2 * gu_row + gu_row ..][0..gu_row], ut.bytes);
+                        @memcpy(dn_host[ei * dn_row ..][0..dn_row], dt.bytes);
+                    }
+                    const gu_buf = try self.put(gu_host);
+                    const dn_buf = try self.put(dn_host);
+                    try self.experts.put(mem, try mem.dupe(u8, name), .{ .bf16_stacked = .{ .gate_up = gu_buf, .down = dn_buf } });
+                },
+            }
+        }
         pub fn take(self: *Self, name: []const u8, want: schema.Want) !void {
             if (want.role == .integer_vector) return;
+            if (want.role == .routed_experts) return self.takeExperts(name, want.shape.dims[0], want.shape.dims[1], want.shape.dims[2]);
             if (want.role == .embedding and !(self.c.tie_embeddings and std.mem.endsWith(u8, name, "embed_tokens"))) return;
             const mem = self.storage.allocator();
             if (want.role != .matrix and want.role != .embedding) {
@@ -102,31 +227,75 @@ pub fn Placed(comptime B: type) type {
                 return;
             }
             const recipe = want.recipe;
-            const scale = switch (recipe.format) {
-                .bf16 => self.dummy,
+            if (recipe.format == .exl3) {
+                var kb: [320]u8 = undefined;
+                if (self.reader.header.contains(try std.fmt.bufPrint(&kb, "{s}.trellis", .{name}))) {
+                    var prob: cfg.Problem = .{};
+                    const info = try schema.exl3Info(name, want.shape.dims[0], want.shape.dims[1], self.reader.header, &prob);
+                    const trellis = try self.raw(name, "trellis");
+                    const su = try self.raw(name, if (info.suh_packed) "su" else "suh");
+                    const sv = try self.raw(name, if (info.suh_packed) "sv" else "svh");
+                    const bias: ?B.Buffer = if (info.has_bias) try self.raw(name, "bias") else null;
+                    if (self.dry) return;
+                    const p: wo.Params = .{
+                        .rows = 1,
+                        .n = @intCast(want.shape.dims[0]),
+                        .k = @intCast(want.shape.dims[1]),
+                        .format = .bf16,
+                        .group = 64,
+                        .scale_kind = .bf16,
+                    };
+                    try self.matrices.put(mem, try mem.dupe(u8, name), .{
+                        .weight = trellis,
+                        .scales = su,
+                        .biases = sv,
+                        .extra = bias,
+                        .params = p,
+                        .exl3 = .{
+                            .k = want.shape.dims[1],
+                            .n = want.shape.dims[0],
+                            .halves = info.halves,
+                            .codebook = info.codebook,
+                            .suh_packed = info.suh_packed,
+                            .has_bias = info.has_bias,
+                        },
+                    });
+                    return;
+                }
+            }
+            const eff_format = if (recipe.format == .exl3) @import("quant.zig").Format.bf16 else recipe.format;
+            const scale = switch (eff_format) {
+                .bf16, .exl3 => self.dummy,
                 .mlx4, .mlx8 => try self.raw(name, "scales"),
                 .fp8 => self.dummy,
                 .nvfp4 => try self.raw(name, "weight_scale"),
             };
-            const biases = if (recipe.format == .mlx4 or recipe.format == .mlx8) try self.raw(name, "biases") else self.dummy;
+            const biases = if (eff_format == .mlx4 or eff_format == .mlx8) try self.raw(name, "biases") else self.dummy;
             const weight = try self.raw(name, "weight");
             if (self.dry) return;
-            const kind: wo.Scale = if (recipe.format == .mlx4 or recipe.format == .mlx8) switch ((try self.tensor(name, "scales")).dtype) {
+            const kind: wo.Scale = if (eff_format == .mlx4 or eff_format == .mlx8) switch ((try self.tensor(name, "scales")).dtype) {
                 .bf16 => .bf16,
                 .f16 => .f16,
                 .f32 => .f32,
                 else => return error.Qwen4ScaleStorage,
             } else .bf16;
-            const global: f32 = if (recipe.format == .fp8 or recipe.format == .nvfp4) blk: {
-                const t = try self.tensor(name, if (recipe.format == .fp8) "weight_scale" else "weight_scale_2");
+            const global: f32 = if (eff_format == .fp8 or eff_format == .nvfp4) blk: {
+                const t = try self.tensor(name, if (eff_format == .fp8) "weight_scale" else "weight_scale_2");
                 break :blk @bitCast(std.mem.readInt(u32, t.bytes[0..4], .little));
             } else 1;
+            const wo_format: wo.Format = switch (eff_format) {
+                .bf16, .exl3 => .bf16,
+                .mlx4 => .mlx4,
+                .mlx8 => .mlx8,
+                .fp8 => .fp8,
+                .nvfp4 => .nvfp4,
+            };
             const p: wo.Params = .{
                 .rows = 1,
                 .n = @intCast(want.shape.dims[0]),
                 .k = @intCast(want.shape.dims[1]),
-                .format = @fromBackingInt(@intCast(@backingInt(recipe.format))),
-                .group = if (recipe.format == .mlx4 or recipe.format == .mlx8) @intCast(recipe.group) else 64,
+                .format = wo_format,
+                .group = if (eff_format == .mlx4 or eff_format == .mlx8) @intCast(recipe.group) else 64,
                 .scale_kind = kind,
                 .global_scale = global,
             };
@@ -138,10 +307,11 @@ pub fn Placed(comptime B: type) type {
             const w = try self.tensor(name, "weight");
             if (w.rank != 2) return error.Qwen4LookupShape;
             if (id >= w.shape[0]) return error.TokenOutOfRange;
-            const recipe = try self.c.quant.of(name, problem);
+            const raw_recipe = try self.c.quant.of(name, problem);
+            const recipe = if (raw_recipe.format == .exl3) @import("quant.zig").Recipe{} else raw_recipe;
             const width = out.len;
             const stored_width = switch (recipe.format) {
-                .bf16, .fp8 => w.shape[1],
+                .bf16, .fp8, .exl3 => w.shape[1],
                 .mlx4 => try std.math.mul(usize, w.shape[1], 8),
                 .mlx8 => try std.math.mul(usize, w.shape[1], 4),
                 .nvfp4 => try std.math.mul(usize, w.shape[1], 2),
@@ -162,7 +332,7 @@ pub fn Placed(comptime B: type) type {
             for (out, 0..) |*value, i| {
                 const at = id * width + i;
                 const decoded: f32 = switch (recipe.format) {
-                    .bf16 => unreachable,
+                    .bf16, .exl3 => unreachable,
                     .mlx4, .mlx8 => blk: {
                         const code = (w.bytes[at * bits / 8] >> @as(u3, @intCast((at * bits) % 8))) & (if (bits == 4) @as(u8, 15) else 255);
                         const g = id * (width / recipe.group) + i / recipe.group;

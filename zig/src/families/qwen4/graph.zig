@@ -11,14 +11,15 @@ pub fn layers(c: *const cfg.Config, out: []Layer) ![]const Layer {
             .indexed_attention => .indexed_attention,
         },
         .ple = c.ple[i],
-        .feed_forward = .dense,
+        .feed_forward = if (c.is_moe) .routed else .dense,
     };
     return out[0..c.layers];
 }
 pub fn geometry(c: *const cfg.Config, ls: []const Layer) !shared.Geometry {
     if (ls.len != c.layers) return error.WrongLayerLayout;
+    const expected_ff: shared.FeedForward = if (c.is_moe) .routed else .dense;
     for (ls, 0..) |l, i| {
-        if (l.feed_forward != .dense) return error.RoutedQwen4Layer;
+        if (l.feed_forward != expected_ff) return error.RoutedQwen4Layer;
         const kind: shared.Kind = if (c.kinds[i] == .linear_attention) .linear_attention else .indexed_attention;
         if (l.kind != kind or l.ple != c.ple[i]) return error.WrongLayerLayout;
     }

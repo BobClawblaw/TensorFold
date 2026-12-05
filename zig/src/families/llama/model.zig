@@ -8,6 +8,7 @@ const shards = @import("../../core/checkpoint.zig");
 const frags = @import("../../core/frags.zig");
 const tfq5_metal = @import("../../core/tfq5_metal.zig");
 const tfq5_store = @import("../../core/tfq5_metal_store.zig");
+const exl3_proj = @import("../../core/exl3_projection.zig");
 const weights = @import("weights.zig");
 const contracts = @import("contracts.zig");
 
@@ -37,6 +38,8 @@ pub const Model = struct {
     /// Optional TFQ5 `.tffp5` shard store and Metal pipelines when serving a TFQ5 checkpoint.
     tfq5_store: ?tfq5_store.Tfp5MetalStore = null,
     tfq5_pipes: ?tfq5_metal.Pipelines = null,
+    /// Optional EXL3 Metal projection pipelines when serving an EXL3 checkpoint.
+    exl3_pipes: ?exl3_proj.Pipelines = null,
 
     pub fn load(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !*Model {
         return loadOn(gpa, io, dir, null);
@@ -58,6 +61,7 @@ pub const Model = struct {
         m.head_norm = null;
         m.tfq5_store = null;
         m.tfq5_pipes = null;
+        m.exl3_pipes = null;
         m.device = try mtl.Device.init();
         errdefer m.device.deinit();
         // prompt chunks' GEMM and attention run on Metal 4 tensor units: an M5 or later
@@ -73,18 +77,22 @@ pub const Model = struct {
         };
         defer shards.freeShardFiles(gpa, files);
         for (files) |path| try m.checkpoint.addFile(m.device, path, "");
+        errdefer {
+            if (m.exl3_pipes) |*p| p.deinit();
+            if (m.tfq5_pipes) |*p| p.deinit();
+            if (m.tfq5_store) |*s| s.deinit();
+        }
         if (config.weights == .tfq5) {
             m.tfq5_store = try tfq5_store.Tfp5MetalStore.loadDir(gpa, io, m.device, dir);
             m.tfq5_pipes = try tfq5_metal.Pipelines.load(gpa, m.device);
             m.weights = try weights.loadTfq5(gpa, &m.checkpoint, &m.tfq5_store.?, &m.config);
+        } else if (config.weights == .exl3) {
+            m.exl3_pipes = try exl3_proj.Pipelines.load(m.device);
+            m.weights = try weights.loadExl3(gpa, &m.checkpoint, &m.config);
         } else {
             m.weights = try read_weights(gpa, &m.checkpoint, &m.config);
         }
-        errdefer {
-            m.weights.deinit(gpa);
-            if (m.tfq5_pipes) |*p| p.deinit();
-            if (m.tfq5_store) |*s| s.deinit();
-        }
+        errdefer m.weights.deinit(gpa);
         {
             const src = try contracts.glueSource(gpa);
             defer gpa.free(src);
@@ -148,6 +156,7 @@ pub const Model = struct {
         m.prompt_attn.deinit();
         for (m.glue) |p| p.deinit();
         m.weights.deinit(m.gpa);
+        if (m.exl3_pipes) |*p| p.deinit();
         if (m.tfq5_pipes) |*p| p.deinit();
         if (m.tfq5_store) |*s| s.deinit();
         m.checkpoint.deinit();

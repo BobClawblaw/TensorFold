@@ -48,6 +48,7 @@ pub const qsa_control_source = @import("qsa_control_source.zig");
 pub const cuda_ple = @import("cuda_ple.zig");
 pub const metal_ple = @import("metal_ple.zig");
 pub const metal_gdn = @import("metal_gdn.zig");
+pub const moe_metal = @import("moe_metal.zig");
 pub const Config = config.Config;
 pub const Problem = config.Problem;
 test {

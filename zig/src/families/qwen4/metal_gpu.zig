@@ -14,10 +14,20 @@ pub fn Gpu(comptime M: type) type {
     const Gdn = @import("metal_gdn.zig").Kernels(M);
     const Attention = @import("metal_attention.zig").Kernels(M);
     const Ple = @import("metal_ple.zig").Kernels(M);
+    const Moe = @import("moe_metal.zig");
+    const MoeKernels = Moe.Kernels(M);
+    const has_exl3 = @hasDecl(core, "exl3_projection");
+    const Exl3 = if (has_exl3) core.exl3_projection else struct {
+        pub const Pipelines = struct {
+            pub fn deinit(_: *@This()) void {}
+        };
+    };
+    const ExpertTable = struct { gate: M.Buffer, up: M.Buffer, down: M.Buffer };
     return struct {
         const Self = @This();
         pub const Storage = B;
         pub const kind: @import("native_admission.zig").Backend = .metal;
+        a: std.mem.Allocator,
         backend: *B,
         c: *const cfg.Config,
         rounding: core.hc_pointwise.Rounding,
@@ -28,12 +38,15 @@ pub fn Gpu(comptime M: type) type {
         gdn: ?Gdn = null,
         attention: ?Attention = null,
         lexical: ?Ple = null,
+        moe: ?MoeKernels = null,
+        exl3: ?Exl3.Pipelines = null,
+        expert_tables: ?[]?ExpertTable = null,
         rope: ?M.Buffer = null,
         trace: ?@import("node_trace.zig").Sink(B) = null,
         pub fn load(a: std.mem.Allocator, b: *B, c: *const cfg.Config, p: *cfg.Problem, rounding: core.hc_pointwise.Rounding) !Self {
             _ = b.commands orelse return error.Qwen4CommandSessionMissing;
             const g = try @import("native_admission.zig").check(c, .metal, p);
-            var out: Self = .{ .backend = b, .c = c, .rounding = rounding };
+            var out: Self = .{ .a = a, .backend = b, .c = c, .rounding = rounding };
             errdefer out.drop();
             const body = @embedFile("../../../kernels/metal/core/weight_only.h");
             const hc_body = @embedFile("../../../kernels/metal/core/hc_activation.h");
@@ -66,10 +79,32 @@ pub fn Gpu(comptime M: type) type {
                 out.rope = try b.upload(std.mem.sliceAsBytes(table));
             }
             if (c.ple_count > 0) out.lexical = try Ple.load(a, b.device, c);
+            if (c.is_moe) {
+                out.moe = try MoeKernels.load(b.device);
+                if (c.quant.mode == .exl3) {
+                    const tables = try a.alloc(?ExpertTable, c.layers);
+                    @memset(tables, null);
+                    out.expert_tables = tables;
+                }
+            }
+            if (c.quant.mode == .exl3) {
+                if (comptime !has_exl3) return error.Qwen4Exl3Unavailable;
+                var pipes = try Exl3.Pipelines.load(b.device);
+                pipes.gpu_cores = 64;
+                out.exl3 = pipes;
+            }
             return out;
         }
         fn drop(g: *Self) void {
-            inline for (.{ "lexical", "attention", "gdn", "hc", "pointwise", "activation", "projection" }) |field| if (@field(g, field)) |*k| k.deinit();
+            if (g.expert_tables) |tables| {
+                for (tables) |maybe| if (maybe) |t| {
+                    g.backend.release(t.down);
+                    g.backend.release(t.up);
+                    g.backend.release(t.gate);
+                };
+                g.a.free(tables);
+            }
+            inline for (.{ "exl3", "moe", "lexical", "attention", "gdn", "hc", "pointwise", "activation", "projection" }) |field| if (@field(g, field)) |*k| k.deinit();
             if (g.rope) |b| g.backend.release(b);
             g.* = undefined;
         }
@@ -99,10 +134,143 @@ pub fn Gpu(comptime M: type) type {
             return .{ .buffer = b, .len = b.length() };
         }
         pub fn project(g: *Self, w: Model.Matrix, x: Tensor, y: Tensor) !void {
+            if (w.exl3 != null) return error.Qwen4Exl3NeedsScratch;
             var p = w.params;
             p.rows = @intCast(x.rows);
             if (y.rows != x.rows or y.width != w.params.n) return error.Qwen4ProjectionShape;
             try g.projection.?.encode(try g.encoder(), p, try view(Projection.View, x), raw(Projection.View, w.weight), raw(Projection.View, w.scales), raw(Projection.View, w.biases), try view(Projection.View, y));
+        }
+        pub fn projectScratch(g: *Self, scratch: *Scratch, w: Model.Matrix, x: Tensor, y: Tensor) !void {
+            if (w.exl3 == null) return g.project(w, x, y);
+            if (comptime !has_exl3) return error.Qwen4Exl3Unavailable;
+            if (y.rows != x.rows or y.width != w.params.n) return error.Qwen4ProjectionShape;
+            const pipes = &(g.exl3 orelse return error.Qwen4Exl3Unavailable);
+            const meta = w.exl3.?;
+            const need = try Exl3.scratchBytes(meta.k, meta.n, x.rows);
+            const mark = scratch.used;
+            defer scratch.rewind(mark) catch unreachable;
+            const tmp = try scratch.take(1, (need + 3) / 4, .f32);
+            const mat = try toExl3Matrix(w.weight, w.scales, w.biases, w.extra, meta);
+            try Exl3.encode(
+                pipes,
+                try g.encoder(),
+                mat,
+                .{ .buffer = x.buffer, .offset = x.offset },
+                .{ .buffer = y.buffer, .offset = y.offset },
+                .{ .buffer = tmp.buffer, .offset = tmp.offset },
+                .{ .count = x.rows, .x_stride = meta.k, .y_stride = meta.n, .output = .bf16 },
+            );
+        }
+        fn toExl3Matrix(trellis: M.Buffer, su: M.Buffer, sv: M.Buffer, bias: ?M.Buffer, meta: @import("device_weights.zig").Placed(B).Exl3Meta) !Exl3.Matrix {
+            return .{
+                .trellis = .{ .buffer = trellis, .offset = meta.trellis_off },
+                .suh = .{ .buffer = su, .offset = meta.suh_off },
+                .svh = .{ .buffer = sv, .offset = meta.svh_off },
+                .bias = if (meta.has_bias) .{ .buffer = bias orelse trellis, .offset = meta.bias_off } else null,
+                .k = meta.k,
+                .n = meta.n,
+                .width = .{ .halves = meta.halves },
+                .codebook = switch (meta.codebook) {
+                    0 => .inst3,
+                    1 => .mcg,
+                    2 => .mul1,
+                    else => return error.Qwen4Exl3Codebook,
+                },
+                .suh_format = if (meta.suh_packed) .packed_signs else .f16,
+                .svh_format = if (meta.suh_packed) .packed_signs else .f16,
+            };
+        }
+        fn buildDescriptors(g: *Self, slab: M.Buffer, metas: []const @import("device_weights.zig").Placed(B).Exl3Meta) !M.Buffer {
+            if (comptime !has_exl3) return error.Qwen4Exl3Unavailable;
+            const descs = try g.a.alloc(Exl3.ExpertDescriptor, metas.len);
+            defer g.a.free(descs);
+            for (metas, 0..) |m, i| {
+                const mat = try toExl3Matrix(slab, slab, slab, if (m.has_bias) slab else null, m);
+                descs[i] = try Exl3.descriptor(mat);
+            }
+            return g.backend.upload(std.mem.sliceAsBytes(descs));
+        }
+        fn expertTable(g: *Self, layer: usize, slab: anytype) !ExpertTable {
+            const tables = g.expert_tables orelse return error.Qwen4Exl3Unavailable;
+            if (tables[layer]) |t| return t;
+            const gate = try g.buildDescriptors(slab.slab, slab.gate);
+            errdefer g.backend.release(gate);
+            const up = try g.buildDescriptors(slab.slab, slab.up);
+            errdefer g.backend.release(up);
+            const down = try g.buildDescriptors(slab.slab, slab.down);
+            const out: ExpertTable = .{ .gate = gate, .up = up, .down = down };
+            tables[layer] = out;
+            return out;
+        }
+        pub fn routed(g: *Self, scratch: *Scratch, layer: usize, w: Model.Moe, x: Tensor, y: Tensor) !void {
+            const k = &(g.moe orelse return error.Qwen4MoeUnavailable);
+            const c = g.c;
+            const rows = x.rows;
+            const top_k = c.num_experts_per_tok;
+            const pairs = rows * top_k;
+            const has_shared = w.shared != null;
+            const mark = scratch.used;
+            defer scratch.rewind(mark) catch unreachable;
+            const args: Moe.Args = .{
+                .rows = @intCast(rows),
+                .hidden = @intCast(c.hidden),
+                .num_experts = @intCast(c.num_experts),
+                .top_k = @intCast(top_k),
+                .moe_inter = @intCast(c.moe_intermediate),
+                .has_shared = @intFromBool(has_shared),
+            };
+            const router_logits = try scratch.take(rows, c.num_experts, .f32);
+            const picks = try scratch.take(pairs, 1, .f32);
+            const weights = try scratch.take(pairs, 1, .f32);
+            const shared_scales = try scratch.take(rows, 1, .f32);
+            const enc = try g.encoder();
+            k.routerLogits(enc, args, try view(MoeKernels.View, x), raw(MoeKernels.View, w.router.weight), try view(MoeKernels.View, router_logits));
+            k.topkSoftmax(enc, args, try view(MoeKernels.View, router_logits), try view(MoeKernels.View, picks), try view(MoeKernels.View, weights));
+            var shared_out = x;
+            if (w.shared) |sh| {
+                k.encodeSharedGate(try g.encoder(), args, try view(MoeKernels.View, x), raw(MoeKernels.View, sh.gate_weight.weight), try view(MoeKernels.View, shared_scales));
+                shared_out = try scratch.take(rows, c.hidden, .bf16);
+                const sh_mark = scratch.used;
+                defer scratch.rewind(sh_mark) catch unreachable;
+                const sg = try scratch.take(rows, c.shared_intermediate, .bf16);
+                const su = try scratch.take(rows, c.shared_intermediate, .bf16);
+                const sa = try scratch.take(rows, c.shared_intermediate, .bf16);
+                try g.projectScratch(scratch, sh.gate, x, sg);
+                try g.projectScratch(scratch, sh.up, x, su);
+                try g.swiglu(sg, su, sa);
+                try g.projectScratch(scratch, sh.down, sa, shared_out);
+            }
+            const down_out = try scratch.take(pairs, c.hidden, .bf16);
+            switch (w.experts) {
+                .bf16_stacked => |st_exp| {
+                    const act = try scratch.take(pairs, c.moe_intermediate, .bf16);
+                    const e2 = try g.encoder();
+                    k.encodeBf16GateUpSwiglu(e2, args, try view(MoeKernels.View, x), raw(MoeKernels.View, st_exp.gate_up), try view(MoeKernels.View, picks), try view(MoeKernels.View, act));
+                    k.encodeBf16Down(e2, args, try view(MoeKernels.View, act), raw(MoeKernels.View, st_exp.down), try view(MoeKernels.View, picks), try view(MoeKernels.View, down_out));
+                },
+                .exl3_slab => |slab| {
+                    if (comptime !has_exl3) return error.Qwen4Exl3Unavailable;
+                    const pipes = &(g.exl3 orelse return error.Qwen4Exl3Unavailable);
+                    const tbl = try g.expertTable(layer, slab);
+                    const gate_out = try scratch.take(pairs, c.moe_intermediate, .bf16);
+                    const up_out = try scratch.take(pairs, c.moe_intermediate, .bf16);
+                    const act = try scratch.take(pairs, c.moe_intermediate, .bf16);
+                    const need_gu = try Exl3.scratchBytes(c.hidden, c.moe_intermediate, pairs);
+                    const need_dn = try Exl3.scratchBytes(c.moe_intermediate, c.hidden, pairs);
+                    const ex_tmp = try scratch.take(1, (@max(need_gu, need_dn) + 3) / 4, .f32);
+                    const picks_v: Exl3.View = .{ .buffer = picks.buffer, .offset = picks.offset };
+                    const tmp_v: Exl3.View = .{ .buffer = ex_tmp.buffer, .offset = ex_tmp.offset };
+                    const e_gu = try g.encoder();
+                    e_gu.useResource(slab.slab, M.ResourceUsage.read);
+                    try Exl3.encodeIndexedRoute32(pipes, e_gu, .{ .descriptors = .{ .buffer = tbl.gate }, .count = c.num_experts, .k = c.hidden, .n = c.moe_intermediate }, .{ .buffer = x.buffer, .offset = x.offset }, .{ .buffer = gate_out.buffer, .offset = gate_out.offset }, tmp_v, .{ .count = pairs, .x_stride = c.hidden, .y_stride = c.moe_intermediate, .output = .bf16, .routes = .{ .ids = picks_v, .repeat = top_k } });
+                    try Exl3.encodeIndexedRoute32(pipes, e_gu, .{ .descriptors = .{ .buffer = tbl.up }, .count = c.num_experts, .k = c.hidden, .n = c.moe_intermediate }, .{ .buffer = x.buffer, .offset = x.offset }, .{ .buffer = up_out.buffer, .offset = up_out.offset }, tmp_v, .{ .count = pairs, .x_stride = c.hidden, .y_stride = c.moe_intermediate, .output = .bf16, .routes = .{ .ids = picks_v, .repeat = top_k } });
+                    try g.hc.?.encode(try g.encoder(), .act, .{ .rows = rows, .width = top_k * c.moe_intermediate }, &.{ try view(Hc.View, gate_out), try view(Hc.View, up_out), try view(Hc.View, act) });
+                    const e_dn = try g.encoder();
+                    e_dn.useResource(slab.slab, M.ResourceUsage.read);
+                    try Exl3.encodeIndexedRoute32(pipes, e_dn, .{ .descriptors = .{ .buffer = tbl.down }, .count = c.num_experts, .k = c.moe_intermediate, .n = c.hidden }, .{ .buffer = act.buffer, .offset = act.offset }, .{ .buffer = down_out.buffer, .offset = down_out.offset }, tmp_v, .{ .count = pairs, .x_stride = c.moe_intermediate, .y_stride = c.hidden, .output = .bf16, .routes = .{ .ids = picks_v, .repeat = 1 } });
+                },
+            }
+            k.encodeCombine(try g.encoder(), args, try view(MoeKernels.View, down_out), try view(MoeKernels.View, weights), try view(MoeKernels.View, shared_out), try view(MoeKernels.View, shared_scales), try view(MoeKernels.View, y));
         }
         pub fn hcNorm(g: *Self, n: Model.Norm, x: Tensor, sums: Tensor, y: Tensor, eps: f32) !void {
             if (!n.prepared) return error.Qwen4NormNotPrepared;

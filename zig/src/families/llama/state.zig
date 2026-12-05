@@ -2,6 +2,7 @@
 const std = @import("std");
 const mtl = @import("metal");
 const cfg = @import("config.zig");
+const exl3_proj = @import("../../core/exl3_projection.zig");
 
 /// Rows one stream's decode window takes at most (a verify window: the pending token and its drafts).
 pub const window_rows = 16;
@@ -78,7 +79,7 @@ pub const Cache = struct {
     }
 };
 
-pub const fields = [_][]const u8{ "ids", "resid", "x", "q", "qn", "att", "y", "gu", "act", "logits_all", "pm", "pl", "po", "wq", "tfq5_partials", "tfq5_xrot" };
+pub const fields = [_][]const u8{ "ids", "resid", "x", "q", "qn", "att", "y", "gu", "act", "logits_all", "pm", "pl", "po", "wq", "tfq5_partials", "tfq5_xrot", "exl3_scratch" };
 
 /// Bytes of each Scratch buffer for `rows` rows at once, in `fields` order.
 fn sizes(c: *const cfg.Config, rows: usize) [fields.len]usize {
@@ -90,11 +91,19 @@ fn sizes(c: *const cfg.Config, rows: usize) [fields.len]usize {
     const max_proj = @max(@max(c.queryWidth(), c.intermediate), h);
     const tfq5_p = if (c.weights == .tfq5) @as(usize, @min(r, 8)) * @max(max_proj, c.vocab) * 8 * 4 else 16;
     const tfq5_xr = if (c.weights == .tfq5) r * max_proj * 2 else 16;
+    const exl3_s: usize = if (c.weights == .exl3) blk: {
+        const ak = std.mem.alignForward(usize, max_proj, 128);
+        const av = std.mem.alignForward(usize, @max(max_proj, c.vocab), 128);
+        const body = exl3_proj.scratchBytes(ak, ak, r) catch unreachable;
+        const head = exl3_proj.scratchBytes(ak, av, if (prompt) 1 else r) catch unreachable;
+        break :blk @max(body, head);
+    } else 16;
     return .{
         r * 4,                                       r * h * 2,                                                      r * h * 2,                    r * c.qkvWidth() * 2,
         qw,                                          qw,                                                             r * h * 2,                    r * 2 * c.intermediate * 2,
         r * c.intermediate * 2,                      @as(usize, @min(r, batch_rows)) * c.vocab * 2,                  if (prompt) 16 else partials, if (prompt) 16 else partials,
         if (prompt) 16 else partials * cfg.head_dim, if (prompt and c.weights == .int4_g32) dequantBytes(c) else 16, tfq5_p,                       tfq5_xr,
+        exl3_s,
     };
 }
 
@@ -127,6 +136,7 @@ pub const Scratch = struct {
     wq: mtl.Buffer, // an int4 projection as bf16 for a prompt chunk's GEMM
     tfq5_partials: mtl.Buffer, // Split-K fp32 partials for TFQ5 decode
     tfq5_xrot: mtl.Buffer, // FWHT-128 rotated fp16 activations for TFQ5 NAX prefill
+    exl3_scratch: mtl.Buffer, // Rotated activation and FP32 accumulation workspace for EXL3
     rows: usize,
 
     /// Buffers for `rows` rows at once (batch_rows for decode, prompt_rows for prompt chunks).
