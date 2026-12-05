@@ -51,6 +51,7 @@ pub const Model = struct {
 
         var vocab = try wt.loadVocab(gpa, device, &ck, &c, world, rank);
         errdefer vocab.deinit();
+        ck.releaseTouched();
 
         const layers = try gpa.alloc(wt.LayerWeights, c.num_hidden_layers);
         var loaded: usize = 0;
@@ -61,6 +62,7 @@ pub const Model = struct {
         var total_bytes: u64 = vocab.bytes();
         for (0..c.num_hidden_layers) |li| {
             layers[li] = try wt.loadLayer(gpa, device, &ck, &c, li, world, rank);
+            ck.releaseTouched();
             loaded += 1;
             total_bytes += layers[li].bytes();
             if ((li + 1) % 16 == 0 or li + 1 == c.num_hidden_layers) {

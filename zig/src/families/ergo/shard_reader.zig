@@ -16,6 +16,7 @@ pub const TensorLoc = struct {
 pub const ShardReader = struct {
     gpa: std.mem.Allocator,
     fds: []std.posix.fd_t,
+    dirty: []bool,
     map: std.StringHashMapUnmanaged(TensorLoc) = .empty,
 
     pub fn open(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !ShardReader {
@@ -51,11 +52,14 @@ pub const ShardReader = struct {
         }
 
         const fds = try gpa.alloc(std.posix.fd_t, shard_names.items.len);
+        const dirty = try gpa.alloc(bool, shard_names.items.len);
+        @memset(dirty, false);
         var opened: usize = 0;
         var map: std.StringHashMapUnmanaged(TensorLoc) = .empty;
         errdefer {
             for (fds[0..opened]) |fd| _ = std.c.close(fd);
             gpa.free(fds);
+            gpa.free(dirty);
             var ki = map.keyIterator();
             while (ki.next()) |k| gpa.free(k.*);
             map.deinit(gpa);
@@ -111,7 +115,17 @@ pub const ShardReader = struct {
                 });
             }
         }
-        return .{ .gpa = gpa, .fds = fds, .map = map };
+        return .{ .gpa = gpa, .fds = fds, .dirty = dirty, .map = map };
+    }
+
+    /// Evict APFS file-cache pages for every shard read since the last release call.
+    pub fn releaseTouched(r: *const ShardReader) void {
+        for (r.fds, r.dirty) |fd, *d| {
+            if (d.*) {
+                file_cache.release(fd);
+                d.* = false;
+            }
+        }
     }
 
     pub fn deinit(r: *ShardReader) void {
@@ -120,6 +134,7 @@ pub const ShardReader = struct {
             _ = std.c.close(fd);
         }
         r.gpa.free(r.fds);
+        r.gpa.free(r.dirty);
         var ki = r.map.keyIterator();
         while (ki.next()) |k| r.gpa.free(k.*);
         r.map.deinit(r.gpa);
@@ -135,11 +150,13 @@ pub const ShardReader = struct {
 
     pub fn read(r: *const ShardReader, loc: TensorLoc, dst: []u8) !void {
         if (dst.len < loc.len) return error.BufferTooSmall;
+        r.dirty[loc.shard_idx] = true;
         try preadAll(r.fds[loc.shard_idx], dst[0..loc.len], loc.file_off);
     }
 
     pub fn readSlice(r: *const ShardReader, loc: TensorLoc, byte_off: u64, dst: []u8) !void {
         if (byte_off + dst.len > loc.len) return error.OutOfBounds;
+        r.dirty[loc.shard_idx] = true;
         try preadAll(r.fds[loc.shard_idx], dst, loc.file_off + byte_off);
     }
 };
