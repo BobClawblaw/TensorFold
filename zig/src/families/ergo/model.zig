@@ -128,7 +128,7 @@ pub const Model = struct {
 
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
-        const cb = m.queue.commandBuffer();
+        var cb = m.queue.commandBuffer();
         var enc = cb.compute(.serial);
 
         // 1. Embedding -> FP32 residual + L0 pre-attention RMSNorm
@@ -152,10 +152,16 @@ pub const Model = struct {
             const has_next = (li + 1 < m.layers.len) or want_logits;
             const next_buf = if (li + 1 < m.layers.len) m.layers[li + 1].norms_buf else m.vocab.final_norm;
             const next_off = if (li + 1 < m.layers.len) m.layers[li + 1].attn_norm_off else 0;
-            try ly.encode(cb, &enc, &m.K, &m.c, &m.layers[li], next_buf, next_off, has_next, &m.kv, &m.scratch, m.pair, m.world, m.rank, rows);
+            try ly.encode(m.queue, &cb, &enc, &m.K, &m.c, &m.layers[li], next_buf, next_off, has_next, &m.kv, &m.scratch, m.pair, m.world, m.rank, rows);
             if (taps) |th| {
                 th.encode(th.ctx, enc, li, m.scratch.res_f32, m.scratch.taps_bf16, rows);
                 enc.barrier();
+            }
+            if (m.pair == null and rows > 8 and (li + 1) % 8 == 0 and li + 1 < m.layers.len) {
+                enc.end();
+                cb.commit();
+                cb = m.queue.commandBuffer();
+                enc = cb.compute(.serial);
             }
         }
 
@@ -174,7 +180,7 @@ pub const Model = struct {
                 enc.setBuffer(dst.buf, dst.off, 2);
                 enc.dispatchGroups(.{ .width = logit_rows }, .{ .width = 1024 });
                 enc.end();
-                const ex = p.beginEventExchange(cb, @as(usize, logit_rows) * 8);
+                const ex = p.beginEventExchange(m.queue, &cb, @as(usize, logit_rows) * 8);
                 enc = cb.compute(.serial);
                 enc.setPipeline(m.K.pair_pick);
                 enc.setBuffer(ex.wbuf, ex.send_off, 0);

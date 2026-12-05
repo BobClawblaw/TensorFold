@@ -10,7 +10,8 @@ const ref = @import("ref.zig");
 const wt = @import("weights.zig");
 
 pub fn encode(
-    cb: mtl.CommandBuffer,
+    queue: mtl.Queue,
+    cb: *mtl.CommandBuffer,
     enc_ptr: *mtl.ComputeEncoder,
     K: *const kn.Kernels,
     c: *const cfg.Config,
@@ -97,7 +98,7 @@ pub fn encode(
 
     if (pair) |p| {
         enc.end();
-        const ex = p.beginEventExchange(cb, @as(usize, rows) * H * 4);
+        const ex = p.beginEventExchange(queue, cb, @as(usize, rows) * H * 4);
         enc = cb.compute(.serial);
         K.residualPair(
             enc,
@@ -143,7 +144,7 @@ pub fn encode(
 
         if (pair) |p| {
             enc.end();
-            const ex = p.beginEventExchange(cb, @as(usize, rows) * H * 4);
+            const ex = p.beginEventExchange(queue, cb, @as(usize, rows) * H * 4);
             enc = cb.compute(.serial);
             K.residualPair(enc, ex, l.norms_buf, l.post_ffn_norm_off, l.norms_buf, l.post_ffn_norm_off, l.norms_buf, l.post_ffn_scale_off, next_norm_buf, next_norm_off, s.res_f32, s.normed_bf16, rows, H, false, has_next_norm, c.rms_norm_eps);
         } else {
@@ -266,7 +267,7 @@ pub fn encode(
     // 3d. Batched RDMA exchange of [routed_partial, shared_partial] + Spherical Residual Boundary 2
     if (pair) |p| {
         enc.end();
-        const ex = p.beginEventExchange(cb, 2 * @as(usize, rows) * H * 4);
+        const ex = p.beginEventExchange(queue, cb, 2 * @as(usize, rows) * H * 4);
         enc = cb.compute(.serial);
         K.residualPair(enc, ex, l.norms_buf, l.shared_norm_off, l.norms_buf, l.post_ffn_norm_off, l.norms_buf, l.post_ffn_scale_off, next_norm_buf, next_norm_off, s.res_f32, s.normed_bf16, rows, H, true, has_next_norm, c.rms_norm_eps);
     } else {

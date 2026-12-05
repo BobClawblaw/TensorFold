@@ -193,11 +193,13 @@ pub const Pair = struct {
         rank: u32,
     };
 
-    /// Queue an exchange already written to `part()`, flushing via SharedEvent for full Apple Silicon cache coherency.
-    pub fn beginEventExchange(p: *Pair, cb: mtl.CommandBuffer, bytes: usize) Exchange {
+    /// Commit the producer CB on `part()` and gate a fresh consumer CB via SharedEvent.
+    pub fn beginEventExchange(p: *Pair, q: mtl.Queue, cb: *mtl.CommandBuffer, bytes: usize) Exchange {
         _ = p.queue(bytes);
         const x = p.x;
         if (p.post_ev) |ev| cb.signal(ev, x);
+        cb.commit();
+        cb.* = q.commandBuffer();
         if (p.land_ev) |ev| cb.waitFor(ev, x);
         return .{
             .x = x,
