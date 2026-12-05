@@ -61,6 +61,8 @@ pub const Mxfp4Args = extern struct {
     out_f32: u32,
 };
 pub const CombineArgs = extern struct { rows: u32, hidden: u32, top_k: u32, e_lo: u32, e_hi: u32, eps: f32 };
+pub const Exl3GroupArgs = extern struct { pairs: u32, local_count: u32, up_n: u32, dn_n: u32 };
+pub const Exl3MatArgs = extern struct { k: u32, n: u32, pad0: u32 = 0, pad1: u32 = 0 };
 
 pub const Kernels = struct {
     embed_norm: mtl.Pipeline,
@@ -79,6 +81,8 @@ pub const Kernels = struct {
     ep_local_ids: mtl.Pipeline,
     mxfp4_routed: mtl.Pipeline,
     combine: mtl.Pipeline,
+    exl3_group: mtl.Pipeline,
+    exl3_mul1_grouped: mtl.Pipeline,
     exl3_pipes: exl3.Pipelines,
 
     pub fn load(device: mtl.Device) !Kernels {
@@ -122,6 +126,10 @@ pub const Kernels = struct {
         errdefer mxfp4_routed.deinit();
         const combine = try mtl.Pipeline.init(device, moe_lib, "ergo_expert_rmsnorm_combine_f32", false);
         errdefer combine.deinit();
+        const exl3_group = try mtl.Pipeline.init(device, moe_lib, "ergo_exl3_group", false);
+        errdefer exl3_group.deinit();
+        const exl3_mul1_grouped = try mtl.Pipeline.init(device, moe_lib, "ergo_exl3_mul1_grouped", false);
+        errdefer exl3_mul1_grouped.deinit();
 
         var exl3_pipes = try exl3.Pipelines.load(device);
         errdefer exl3_pipes.deinit();
@@ -143,6 +151,8 @@ pub const Kernels = struct {
             .ep_local_ids = ep_local_ids,
             .mxfp4_routed = mxfp4_routed,
             .combine = combine,
+            .exl3_group = exl3_group,
+            .exl3_mul1_grouped = exl3_mul1_grouped,
             .exl3_pipes = exl3_pipes,
         };
     }
@@ -164,6 +174,8 @@ pub const Kernels = struct {
         k.ep_local_ids.deinit();
         k.mxfp4_routed.deinit();
         k.combine.deinit();
+        k.exl3_group.deinit();
+        k.exl3_mul1_grouped.deinit();
         k.exl3_pipes.deinit();
     }
 

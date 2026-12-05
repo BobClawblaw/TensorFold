@@ -10,6 +10,17 @@ const Stream = lanes.Stream;
 const R = gpu.max_rows;
 
 const RING = 1024;
+const ergo_window_costs = [_]lanes.config.Cost{
+    .{ .width = 1, .ms = 45.0 },
+    .{ .width = 2, .ms = 47.0 },
+    .{ .width = 3, .ms = 49.0 },
+    .{ .width = 4, .ms = 51.0 },
+    .{ .width = 5, .ms = 53.0 },
+    .{ .width = 6, .ms = 55.0 },
+    .{ .width = 7, .ms = 57.0 },
+    .{ .width = 8, .ms = 60.0 },
+};
+const ergo_draft_prior = [_]f64{ 0.78, 0.68, 0.58, 0.50, 0.42, 0.35, 0.28 };
 
 pub const Backend = struct {
     gpa: std.mem.Allocator,
@@ -64,8 +75,9 @@ pub const Backend = struct {
             .gpu_tokens = false,
             .plain_guard = true,
             .drafts = b.e.draftDepth(),
-            .window_costs = &.{},
-            .mtp_step_ms = if (has) 0.5 else 0,
+            .draft_prior = if (has) &ergo_draft_prior else &.{},
+            .window_costs = if (has) &ergo_window_costs else &.{},
+            .mtp_step_ms = if (has) 1.5 else 0,
             .streams_exact = true,
             .hidden_rows = false,
             .batch_rows = R,

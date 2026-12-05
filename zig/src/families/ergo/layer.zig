@@ -185,14 +185,14 @@ pub fn encode(
             enc.dispatchThreads(.{ .width = pairs }, .{ .width = 256 });
             enc.barrier();
 
-            try exl3.encodeIndexedRoute32(&K.exl3_pipes, enc, xm.upExperts(c), .{ .buffer = s.normed_bf16 }, .{ .buffer = s.moe_act_bf16 }, .{ .buffer = s.exl3_scratch }, .{
-                .count = pairs,
-                .x_stride = H,
-                .y_stride = inter,
-                .output = .bf16,
-                .routes = .{ .ids = .{ .buffer = s.router_local_ids }, .repeat = c.num_experts_per_tok },
-            });
+            enc.setPipeline(K.exl3_group);
+            enc.setBuffer(s.router_local_ids, 0, 0);
+            enc.setBuffer(s.moe_group, 0, 1);
+            enc.setValue(kn.Exl3GroupArgs{ .pairs = pairs, .local_count = xm.local_count, .up_n = inter, .dn_n = H }, 2);
+            enc.dispatchThreads(.{ .width = 1 }, .{ .width = 32 });
             enc.barrier();
+
+            try encodeExl3Grouped(K, enc, xm.upExperts(c), s.normed_bf16, s.moe_act_bf16, s.exl3_scratch, s.router_local_ids, s.moe_group, 0, pairs, c.num_experts_per_tok, H, inter, false);
 
             const act_cnt: u32 = pairs * inter;
             enc.setPipeline(K.relu2);
@@ -202,14 +202,7 @@ pub fn encode(
             enc.dispatchThreads(.{ .width = act_cnt }, .{ .width = 256 });
             enc.barrier();
 
-            try exl3.encodeIndexedRoute32(&K.exl3_pipes, enc, xm.downExperts(c), .{ .buffer = s.moe_act_bf16 }, .{ .buffer = s.moe_out_f32 }, .{ .buffer = s.exl3_scratch }, .{
-                .count = pairs,
-                .x_stride = inter,
-                .y_stride = H,
-                .output = .f32,
-                .routes = .{ .ids = .{ .buffer = s.router_local_ids }, .repeat = 1 },
-            });
-            enc.barrier();
+            try encodeExl3Grouped(K, enc, xm.downExperts(c), s.moe_act_bf16, s.moe_out_f32, s.exl3_scratch, s.router_local_ids, s.moe_group, 16, pairs, 1, inter, H, true);
         },
         .mxfp4 => |*mm| {
             enc.setPipeline(K.mxfp4_routed);
@@ -316,4 +309,69 @@ fn encodeResidualSingle(
         .eps = eps,
     }, 8);
     enc.dispatchGroups(.{ .width = 1, .height = rows }, .{ .width = 256 });
+}
+
+fn encodeExl3Grouped(
+    K: *const kn.Kernels,
+    enc: mtl.ComputeEncoder,
+    experts: exl3.Experts,
+    x: mtl.Buffer,
+    y: mtl.Buffer,
+    scratch: mtl.Buffer,
+    routes: mtl.Buffer,
+    gbuf: mtl.Buffer,
+    ind_off: usize,
+    pairs: u32,
+    repeat: u32,
+    in_k: u32,
+    out_n: u32,
+    out_f32: bool,
+) !void {
+    const sc: exl3.View = .{ .buffer = scratch };
+    try exl3.encodeRotateIndexed(&K.exl3_pipes, enc, experts, .{ .buffer = x }, .{ .buffer = routes }, sc, pairs, repeat, in_k);
+    enc.barrier();
+
+    const sums_off: usize = ((@as(usize, pairs) * in_k * 2) + 15) & ~@as(usize, 15);
+    enc.setPipeline(K.exl3_mul1_grouped);
+    enc.setBuffer(scratch, 0, 0);
+    enc.setBuffer(experts.descriptors.buffer, experts.descriptors.offset, 1);
+    enc.setBuffer(gbuf, 0, 2);
+    enc.setBuffer(scratch, sums_off, 3);
+    enc.setValue(kn.Exl3MatArgs{ .k = in_k, .n = out_n }, 4);
+    enc.dispatchIndirect(gbuf, ind_off, .{ .width = 128 });
+    enc.barrier();
+
+    const a: exl3.Args = .{
+        .k = in_k,
+        .n = out_n,
+        .rows = pairs,
+        .halves = 0,
+        .codebook = 0,
+        .su_signs = 0,
+        .sv_signs = 0,
+        .has_bias = 0,
+        .output_f32 = @intFromBool(out_f32),
+        .input_ids = 0,
+        .output_ids = 0,
+        .routed = 1,
+        .expert_id = 0,
+        .repeat = repeat,
+        .indexed = 1,
+        .experts = @intCast(experts.count),
+        .x_stride = in_k,
+        .y_stride = out_n,
+        .tile_k_stride = 0,
+        .tile_n_stride = 0,
+    };
+    enc.setPipeline(K.exl3_pipes.rotate_out);
+    enc.setBuffer(scratch, sums_off, 0);
+    enc.setBuffer(scratch, 0, 1);
+    enc.setBuffer(scratch, 0, 2);
+    enc.setBuffer(y, 0, 3);
+    enc.setValue(a, 4);
+    enc.setBuffer(scratch, 0, 5);
+    enc.setBuffer(routes, 0, 6);
+    enc.setBuffer(experts.descriptors.buffer, experts.descriptors.offset, 7);
+    enc.dispatchGroups(.{ .width = out_n / 128, .height = pairs }, .{ .width = 32 });
+    enc.barrier();
 }

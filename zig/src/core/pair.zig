@@ -197,6 +197,12 @@ pub const Pair = struct {
     pub fn beginEventExchange(p: *Pair, q: mtl.Queue, cb: *mtl.CommandBuffer, bytes: usize) !Exchange {
         raise();
         cb.commit();
+        var spins: usize = 0;
+        while (spins < 8192) : (spins += 1) {
+            const st = cb.status();
+            if (st == .completed or st == .@"error") break;
+            std.atomic.spinLoopHint();
+        }
         cb.wait();
         if (cb.failure()) |msg| {
             std.log.err("pair rank {d}: GPU failure before exchange {d}: {s}", .{ p.rank, p.x + 1, msg });

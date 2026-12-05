@@ -203,3 +203,155 @@ kernel void ergo_expert_rmsnorm_combine_f32(const device float* expert_out [[buf
     dst[c] = acc;
   }
 }
+
+struct ErgoExl3Desc {
+  const device uchar* trellis;
+  const device ushort* su;
+  const device ushort* sv;
+  const device half* bias;
+  ulong tile_k_stride, tile_n_stride;
+  uint halves, codebook, su_signs, sv_signs, has_bias, reserved;
+};
+
+struct ErgoExl3GroupArgs {
+  uint pairs, local_count, up_n, dn_n;
+};
+
+// Group active local EP pairs into CSR lists + indirect dispatch grids for grouped EXL3 projections.
+kernel void ergo_exl3_group(const device uint* local_ids [[buffer(0)]], device uint* gbuf [[buffer(1)]],
+                            constant ErgoExl3GroupArgs& a [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
+  if (tid != 0u) return;
+  device uint* ind_up = gbuf;
+  device uint* ind_dn = gbuf + 4u;
+  device uint* active = gbuf + 8u;
+  device uint* counts = gbuf + 264u;
+  device uint* offsets = gbuf + 520u;
+  device uint* members = gbuf + 776u;
+  for (uint e = 0u; e < a.local_count; ++e) counts[e] = 0u;
+  for (uint p = 0u; p < a.pairs; ++p) {
+    uint le = local_ids[p];
+    if (le < a.local_count) counts[le] += 1u;
+  }
+  uint num_active = 0u, cur = 0u;
+  for (uint e = 0u; e < a.local_count; ++e) {
+    offsets[e] = cur;
+    uint c = counts[e];
+    if (c != 0u) {
+      active[num_active++] = e;
+      cur += c;
+    }
+    counts[e] = 0u;
+  }
+  for (uint p = 0u; p < a.pairs; ++p) {
+    uint le = local_ids[p];
+    if (le < a.local_count) {
+      members[offsets[le] + counts[le]] = p;
+      counts[le] += 1u;
+    }
+  }
+  ind_up[0] = a.up_n / 32u; ind_up[1] = num_active; ind_up[2] = 1u;
+  ind_dn[0] = a.dn_n / 32u; ind_dn[1] = num_active; ind_dn[2] = 1u;
+}
+
+inline float ergo_exl3_val(ushort state, uint codebook) {
+  uint x = uint(state) * (codebook == 2u ? 0x83DCD12Du : codebook == 1u ? 0xCBAC1FEDu : 89226354u);
+  if (codebook == 2u) {
+    const uint h = 1024u + (x & 255u) + ((x >> 8) & 255u) + ((x >> 16) & 255u) + (x >> 24);
+    return float(half(fma(float(h), float(as_type<half>(ushort(0x1EEE))), float(as_type<half>(ushort(0xC931))))));
+  }
+  if (codebook == 0u) x += 64248484u;
+  x = (x & 0x8FFF8FFFu) ^ 0x3B603B60u;
+  return float(half(float(as_type<half>(ushort(x))) + float(as_type<half>(ushort(x >> 16)))));
+}
+
+struct ErgoExl3MatArgs {
+  uint k, n, pad0, pad1;
+};
+
+// Grouped 4-simdgroup K-split EXL3 matmul with coalesced SRAM tile staging and pure ALU codebook decode.
+kernel void ergo_exl3_mul1_grouped(const device half* x [[buffer(0)]], const device ErgoExl3Desc* descs [[buffer(1)]],
+                                   const device uint* gbuf [[buffer(2)]], device float* sums [[buffer(3)]],
+                                   constant ErgoExl3MatArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                                   ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+  const uint nb = tg.x * 32u;
+  const uint le = gbuf[8u + tg.y];
+  const uint count = gbuf[264u + le];
+  const uint off = gbuf[520u + le];
+  const device uint* members = gbuf + 776u;
+
+  const device uchar* data = descs[le].trellis;
+  const ulong ks = descs[le].tile_k_stride;
+  const ulong ns = descs[le].tile_n_stride;
+  const uint halves = descs[le].halves;
+  const uint codebook = descs[le].codebook;
+  const uint nwords = 4u * halves;
+  const uint cc = lane & 15u, tile_sel = lane >> 4;
+  const uint ring = 128u * halves;
+
+  uint maps[16];
+  #pragma unroll
+  for (uint i = 0u; i < 16u; ++i) {
+    const uint m = (i & 7u) >> 1, n = (i & 1u) + 2u * ((i >> 3) & 1u);
+    const uint p = (4u * (cc & 7u) + m) * 8u + 4u * (cc >> 3) + n;
+    const uint end = ((p + 1u) * halves - ((halves & 1u) ? ((p + 1u) & 1u) : 0u)) / 2u;
+    const uint start = (end + ring - 16u) % ring;
+    const uint wi = start / 32u, bo = start % 32u, nx = (wi + 1u == nwords) ? 0u : (wi + 1u);
+    maps[i] = wi | (bo << 6) | (nx << 11);
+  }
+
+  threadgroup uint tbuf[4][2][64];
+  threadgroup float red[4][4][32];
+  const ulong col0 = ulong(nb >> 4) * ns;
+  const ulong col1 = ulong((nb >> 4) + 1u) * ns;
+
+  for (uint m0 = 0u; m0 < count; m0 += 4u) {
+    const uint m_cnt = min(4u, count - m0);
+    const uint p0 = members[off + m0];
+    const uint p1 = (m_cnt > 1u) ? members[off + m0 + 1u] : p0;
+    const uint p2 = (m_cnt > 2u) ? members[off + m0 + 2u] : p0;
+    const uint p3 = (m_cnt > 3u) ? members[off + m0 + 3u] : p0;
+    const device half* x0 = x + ulong(p0) * a.k;
+    const device half* x1 = x + ulong(p1) * a.k;
+    const device half* x2 = x + ulong(p2) * a.k;
+    const device half* x3 = x + ulong(p3) * a.k;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+    for (uint kb = uint(sg) * 16u; kb < a.k; kb += 64u) {
+      const ulong rbase = ulong(kb >> 4) * ks;
+      const device uint* t0 = reinterpret_cast<const device uint*>(data + rbase + col0);
+      const device uint* t1 = reinterpret_cast<const device uint*>(data + rbase + col1);
+      for (uint w = lane; w < nwords; w += 32u) {
+        tbuf[sg][0][w] = t0[w];
+        tbuf[sg][1][w] = t1[w];
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      #pragma unroll
+      for (uint i = 0u; i < 16u; ++i) {
+        const uint mp = maps[i];
+        const uint wi = mp & 63u, bo = (mp >> 6) & 31u;
+        const uint lo = tbuf[sg][tile_sel][wi];
+        const uint hi = tbuf[sg][tile_sel][mp >> 11];
+        const uint carry = (hi >> ((32u - bo) & 31u)) & (0u - uint(bo != 0u));
+        const ushort state = ushort(((lo << bo) | carry) >> 16);
+        const float wv = ergo_exl3_val(state, codebook);
+        acc0 = fma(float(x0[kb + i]), wv, acc0);
+        if (m_cnt > 1u) acc1 = fma(float(x1[kb + i]), wv, acc1);
+        if (m_cnt > 2u) acc2 = fma(float(x2[kb + i]), wv, acc2);
+        if (m_cnt > 3u) acc3 = fma(float(x3[kb + i]), wv, acc3);
+      }
+    }
+
+    red[0][sg][lane] = acc0;
+    if (m_cnt > 1u) red[1][sg][lane] = acc1;
+    if (m_cnt > 2u) red[2][sg][lane] = acc2;
+    if (m_cnt > 3u) red[3][sg][lane] = acc3;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+      sums[ulong(p0) * a.n + nb + lane] = red[0][0][lane] + red[0][1][lane] + red[0][2][lane] + red[0][3][lane];
+      if (m_cnt > 1u) sums[ulong(p1) * a.n + nb + lane] = red[1][0][lane] + red[1][1][lane] + red[1][2][lane] + red[1][3][lane];
+      if (m_cnt > 2u) sums[ulong(p2) * a.n + nb + lane] = red[2][0][lane] + red[2][1][lane] + red[2][2][lane] + red[2][3][lane];
+      if (m_cnt > 3u) sums[ulong(p3) * a.n + nb + lane] = red[3][0][lane] + red[3][1][lane] + red[3][2][lane] + red[3][3][lane];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
