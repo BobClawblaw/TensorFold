@@ -169,7 +169,7 @@ pub const Weights = struct {
 pub fn loadWeights(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: []const u8, c: *const DSparkConfig, world: u32, rank: u32) !Weights {
     var ck = try sr.ShardReader.open(gpa, io, dir);
     defer ck.deinit();
-    const opts = mtl.ResourceOptions.shared;
+    const opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
     const H: usize = c.hidden_size;
     const hd: usize = c.head_dim;
 
@@ -247,6 +247,7 @@ pub fn loadWeights(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: 
         };
         loaded += 1;
     }
+    ck.releaseTouched();
     return .{ .fc = fc, .hidden_norm = hidden_norm, .final_norm = final_norm, .markov_w1 = markov_w1, .markov_w2 = markov_w2, .layers = layers };
 }
 
@@ -255,7 +256,7 @@ fn fmt(buf: *[160]u8, comptime f: []const u8, args: anytype) ![]const u8 {
 }
 
 fn loadF32(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.ShardReader, name: []const u8, n: usize) !mtl.Buffer {
-    const buf = try device.buffer(align64(n * 4), mtl.ResourceOptions.shared);
+    const buf = try device.buffer(align64(n * 4), mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
     errdefer buf.deinit();
     var off: usize = 0;
     _ = try putF32(gpa, ck, buf, &off, name, n);
@@ -281,7 +282,7 @@ fn putF32(gpa: std.mem.Allocator, ck: *const sr.ShardReader, dst_buf: mtl.Buffer
 fn loadRowsBf16(device: mtl.Device, ck: *const sr.ShardReader, name: []const u8, row_lo: usize, rows: usize, cols: usize) !mtl.Buffer {
     const loc = try ck.get(name);
     const nbytes = rows * cols * 2;
-    const buf = try device.buffer(align64(nbytes), mtl.ResourceOptions.shared);
+    const buf = try device.buffer(align64(nbytes), mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
     errdefer buf.deinit();
     try ck.readSlice(loc, @as(u64, row_lo) * cols * 2, buf.contents()[0..nbytes]);
     return buf;
@@ -289,7 +290,7 @@ fn loadRowsBf16(device: mtl.Device, ck: *const sr.ShardReader, name: []const u8,
 
 fn loadColsBf16(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.ShardReader, name: []const u8, rows: usize, total_cols: usize, col_lo: usize, cols: usize) !mtl.Buffer {
     const loc = try ck.get(name);
-    const buf = try device.buffer(align64(rows * cols * 2), mtl.ResourceOptions.shared);
+    const buf = try device.buffer(align64(rows * cols * 2), mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
     errdefer buf.deinit();
     if (col_lo == 0 and cols == total_cols) {
         try ck.read(loc, buf.contents()[0 .. rows * cols * 2]);

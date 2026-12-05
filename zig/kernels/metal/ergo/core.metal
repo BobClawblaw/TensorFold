@@ -212,32 +212,93 @@ struct ErgoLinearArgs {
   uint rows, k, n, out_f32;
 };
 
-// BF16 linear y[rows, n] = x[rows, k] @ W[n, k]^T; 4 simdgroups x 1 output row each per threadgroup.
+// BF16 linear y[rows, n] = x[rows, k] @ W[n, k]^T for rows <= 8; reads each weight row once across all rows.
 kernel void ergo_bf16_linear(const device bfloat* x [[buffer(0)]], const device bfloat* w [[buffer(1)]],
                              device uchar* y [[buffer(2)]], constant ErgoLinearArgs& a [[buffer(3)]],
                              uint2 gid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
                              ushort lane [[thread_index_in_simdgroup]]) {
   const uint col = gid.x * 4u + uint(sg);
-  const uint row = gid.y;
-  if (col >= a.n || row >= a.rows) return;
-  const device bfloat4* xp = (const device bfloat4*)(x + ulong(row) * a.k);
+  const uint rows = a.rows;
+  if (col >= a.n || rows == 0u) return;
   const device bfloat4* wp = (const device bfloat4*)(w + ulong(col) * a.k);
+  const device bfloat4* x4 = (const device bfloat4*)x;
   const uint k4 = a.k >> 2;
-  float acc = 0.0f;
-  for (uint i = lane; i < k4; i += 32u) {
-    float4 xv = float4(xp[i]);
-    float4 wv = float4(wp[i]);
-    acc = fma(xv.x, wv.x, fma(xv.y, wv.y, fma(xv.z, wv.z, fma(xv.w, wv.w, acc))));
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+  const ulong s1 = (rows > 1u) ? ulong(k4) : 0ul;
+  const ulong s2 = (rows > 2u) ? ulong(2u * k4) : 0ul;
+  const ulong s3 = (rows > 3u) ? ulong(3u * k4) : 0ul;
+  const ulong s4 = (rows > 4u) ? ulong(4u * k4) : 0ul;
+  const ulong s5 = (rows > 5u) ? ulong(5u * k4) : 0ul;
+  const ulong s6 = (rows > 6u) ? ulong(6u * k4) : 0ul;
+  const ulong s7 = (rows > 7u) ? ulong(7u * k4) : 0ul;
+  if (rows == 1u) {
+    for (uint i = lane; i < k4; i += 32u) {
+      float4 wv = float4(wp[i]), xv = float4(x4[i]);
+      a0 = fma(xv.x, wv.x, fma(xv.y, wv.y, fma(xv.z, wv.z, fma(xv.w, wv.w, a0))));
+    }
+  } else if (rows <= 4u) {
+    for (uint i = lane; i < k4; i += 32u) {
+      float4 wv = float4(wp[i]);
+      float4 x0 = float4(x4[i]);
+      a0 = fma(x0.x, wv.x, fma(x0.y, wv.y, fma(x0.z, wv.z, fma(x0.w, wv.w, a0))));
+      float4 x1 = float4(x4[s1 + i]);
+      a1 = fma(x1.x, wv.x, fma(x1.y, wv.y, fma(x1.z, wv.z, fma(x1.w, wv.w, a1))));
+      if (rows > 2u) {
+        float4 x2 = float4(x4[s2 + i]);
+        a2 = fma(x2.x, wv.x, fma(x2.y, wv.y, fma(x2.z, wv.z, fma(x2.w, wv.w, a2))));
+      }
+      if (rows > 3u) {
+        float4 x3 = float4(x4[s3 + i]);
+        a3 = fma(x3.x, wv.x, fma(x3.y, wv.y, fma(x3.z, wv.z, fma(x3.w, wv.w, a3))));
+      }
+    }
+  } else {
+    for (uint i = lane; i < k4; i += 32u) {
+      float4 wv = float4(wp[i]);
+      float4 x0 = float4(x4[i]);
+      a0 = fma(x0.x, wv.x, fma(x0.y, wv.y, fma(x0.z, wv.z, fma(x0.w, wv.w, a0))));
+      float4 x1 = float4(x4[s1 + i]);
+      a1 = fma(x1.x, wv.x, fma(x1.y, wv.y, fma(x1.z, wv.z, fma(x1.w, wv.w, a1))));
+      float4 x2 = float4(x4[s2 + i]);
+      a2 = fma(x2.x, wv.x, fma(x2.y, wv.y, fma(x2.z, wv.z, fma(x2.w, wv.w, a2))));
+      float4 x3 = float4(x4[s3 + i]);
+      a3 = fma(x3.x, wv.x, fma(x3.y, wv.y, fma(x3.z, wv.z, fma(x3.w, wv.w, a3))));
+      float4 x4v = float4(x4[s4 + i]);
+      a4 = fma(x4v.x, wv.x, fma(x4v.y, wv.y, fma(x4v.z, wv.z, fma(x4v.w, wv.w, a4))));
+      if (rows > 5u) {
+        float4 x5 = float4(x4[s5 + i]);
+        a5 = fma(x5.x, wv.x, fma(x5.y, wv.y, fma(x5.z, wv.z, fma(x5.w, wv.w, a5))));
+      }
+      if (rows > 6u) {
+        float4 x6 = float4(x4[s6 + i]);
+        a6 = fma(x6.x, wv.x, fma(x6.y, wv.y, fma(x6.z, wv.z, fma(x6.w, wv.w, a6))));
+      }
+      if (rows > 7u) {
+        float4 x7 = float4(x4[s7 + i]);
+        a7 = fma(x7.x, wv.x, fma(x7.y, wv.y, fma(x7.z, wv.z, fma(x7.w, wv.w, a7))));
+      }
+    }
   }
-  acc = simd_sum(acc);
-  if (lane == 0) {
-    ulong idx = ulong(row) * a.n + col;
-    if (a.out_f32 != 0) ((device float*)y)[idx] = acc;
-    else ((device bfloat*)y)[idx] = bfloat(acc);
-  }
+  auto store = [&](uint r, float v) {
+    float s = simd_sum(v);
+    if (lane == 0) {
+      ulong idx = ulong(r) * a.n + col;
+      if (a.out_f32 != 0) ((device float*)y)[idx] = s;
+      else ((device bfloat*)y)[idx] = bfloat(s);
+    }
+  };
+  store(0u, a0);
+  if (rows > 1u) store(1u, a1);
+  if (rows > 2u) store(2u, a2);
+  if (rows > 3u) store(3u, a3);
+  if (rows > 4u) store(4u, a4);
+  if (rows > 5u) store(5u, a5);
+  if (rows > 6u) store(6u, a6);
+  if (rows > 7u) store(7u, a7);
 }
 
-// Tiled 32x32 BF16 GEMM for prefill (rows > 8) using hardware simdgroup_multiply_accumulate.
+// Vectorized 32x32 BF16 GEMM for prefill (rows > 8) using bfloat4 loads and simdgroup_multiply_accumulate.
 kernel void ergo_bf16_gemm(const device bfloat* x [[buffer(0)]], const device bfloat* w [[buffer(1)]],
                            device uchar* y [[buffer(2)]], constant ErgoLinearArgs& a [[buffer(3)]],
                            uint2 gid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
@@ -247,27 +308,45 @@ kernel void ergo_bf16_gemm(const device bfloat* x [[buffer(0)]], const device bf
   if (r0 >= a.rows || c0 >= a.n) return;
   const uint sg_r = (sg >> 1) * 16u;
   const uint sg_c = (sg & 1u) * 16u;
-  threadgroup bfloat xs[32][32];
-  threadgroup bfloat ws[32][32];
+  threadgroup bfloat xs[32][36];
+  threadgroup bfloat ws[32][36];
   threadgroup float ys[32][32];
   simdgroup_float8x8 acc[2][2];
   for (uint i = 0; i < 2; ++i)
     for (uint j = 0; j < 2; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
   const uint tid = sg * 32u + lane;
+  const uint rr = tid >> 2;
+  const uint k8 = (tid & 3u) << 3;
+  const bool valid_x = (r0 + rr) < a.rows;
+  const bool valid_w = (c0 + rr) < a.n;
+  const bool aligned_k = (a.k & 3u) == 0u;
   for (uint k0 = 0; k0 < a.k; k0 += 32u) {
-    for (uint idx = tid; idx < 1024u; idx += 128u) {
-      uint rr = idx >> 5, kk = idx & 31u;
-      xs[rr][kk] = (r0 + rr < a.rows && k0 + kk < a.k) ? x[ulong(r0 + rr) * a.k + k0 + kk] : bfloat(0.0f);
-      ws[kk][rr] = (c0 + rr < a.n && k0 + kk < a.k) ? w[ulong(c0 + rr) * a.k + k0 + kk] : bfloat(0.0f);
+    const uint kk = k0 + k8;
+    const bool vec_ok = aligned_k && (kk + 8u) <= a.k;
+    if (valid_x && vec_ok) {
+      const device bfloat4* xp = (const device bfloat4*)(x + ulong(r0 + rr) * a.k + kk);
+      *(threadgroup bfloat4*)(&xs[rr][k8]) = xp[0];
+      *(threadgroup bfloat4*)(&xs[rr][k8 + 4u]) = xp[1];
+    } else {
+      for (uint j = 0; j < 8u; ++j)
+        xs[rr][k8 + j] = (valid_x && kk + j < a.k) ? x[ulong(r0 + rr) * a.k + kk + j] : bfloat(0.0f);
+    }
+    if (valid_w && vec_ok) {
+      const device bfloat4* wp = (const device bfloat4*)(w + ulong(c0 + rr) * a.k + kk);
+      *(threadgroup bfloat4*)(&ws[rr][k8]) = wp[0];
+      *(threadgroup bfloat4*)(&ws[rr][k8 + 4u]) = wp[1];
+    } else {
+      for (uint j = 0; j < 8u; ++j)
+        ws[rr][k8 + j] = (valid_w && kk + j < a.k) ? w[ulong(c0 + rr) * a.k + kk + j] : bfloat(0.0f);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint kk = 0; kk < 32u; kk += 8u) {
+    for (uint ks = 0; ks < 32u; ks += 8u) {
       simdgroup_bfloat8x8 am[2], bm[2];
-      simdgroup_load(am[0], &xs[sg_r][kk], 32);
-      simdgroup_load(am[1], &xs[sg_r + 8][kk], 32);
-      simdgroup_load(bm[0], &ws[kk][sg_c], 32);
-      simdgroup_load(bm[1], &ws[kk][sg_c + 8], 32);
+      simdgroup_load(am[0], &xs[sg_r][ks], 36);
+      simdgroup_load(am[1], &xs[sg_r + 8][ks], 36);
+      simdgroup_load(bm[0], &ws[sg_c][ks], 36, ulong2(0), true);
+      simdgroup_load(bm[1], &ws[sg_c + 8][ks], 36, ulong2(0), true);
       for (uint i = 0; i < 2; ++i)
         for (uint j = 0; j < 2; ++j) simdgroup_multiply_accumulate(acc[i][j], am[i], bm[j], acc[i][j]);
     }
@@ -277,11 +356,11 @@ kernel void ergo_bf16_gemm(const device bfloat* x [[buffer(0)]], const device bf
     for (uint j = 0; j < 2; ++j) simdgroup_store(acc[i][j], &ys[sg_r + i * 8][sg_c + j * 8], 32);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint idx = tid; idx < 1024u; idx += 128u) {
-    uint rr = idx >> 5, cc = idx & 31u;
-    if (r0 + rr < a.rows && c0 + cc < a.n) {
-      ulong out_i = ulong(r0 + rr) * a.n + (c0 + cc);
-      if (a.out_f32 != 0) ((device float*)y)[out_i] = ys[rr][cc];
-      else ((device bfloat*)y)[out_i] = bfloat(ys[rr][cc]);
+    uint r = idx >> 5, c = idx & 31u;
+    if (r0 + r < a.rows && c0 + c < a.n) {
+      ulong out_i = ulong(r0 + r) * a.n + (c0 + c);
+      if (a.out_f32 != 0) ((device float*)y)[out_i] = ys[r][c];
+      else ((device bfloat*)y)[out_i] = bfloat(ys[r][c]);
     }
   }
 }

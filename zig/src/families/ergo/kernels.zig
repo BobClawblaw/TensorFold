@@ -207,7 +207,7 @@ pub const Kernels = struct {
             e.setBuffer(w, w_off, 1);
             e.setBuffer(y, y_off, 2);
             e.setValue(args, 3);
-            e.dispatchGroups(.{ .width = (out_n + 3) / 4, .height = rows }, .{ .width = 128 });
+            e.dispatchGroups(.{ .width = (out_n + 3) / 4, .height = 1 }, .{ .width = 128 });
         }
     }
 
