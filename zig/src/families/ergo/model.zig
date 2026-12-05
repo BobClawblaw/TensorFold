@@ -180,7 +180,7 @@ pub const Model = struct {
                 enc.setBuffer(dst.buf, dst.off, 2);
                 enc.dispatchGroups(.{ .width = logit_rows }, .{ .width = 1024 });
                 enc.end();
-                const ex = p.beginEventExchange(m.queue, &cb, @as(usize, logit_rows) * 8);
+                const ex = try p.beginEventExchange(m.queue, &cb, @as(usize, logit_rows) * 8);
                 enc = cb.compute(.serial);
                 enc.setPipeline(m.K.pair_pick);
                 enc.setBuffer(ex.wbuf, ex.send_off, 0);

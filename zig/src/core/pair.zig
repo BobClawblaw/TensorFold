@@ -193,12 +193,24 @@ pub const Pair = struct {
         rank: u32,
     };
 
-    /// Commit the producer CB on `part()` and gate a fresh consumer CB via SharedEvent.
-    pub fn beginEventExchange(p: *Pair, q: mtl.Queue, cb: *mtl.CommandBuffer, bytes: usize) Exchange {
-        _ = p.queue(bytes);
-        const x = p.x;
-        if (p.post_ev) |ev| cb.signal(ev, x);
+    /// Commit producer CB, wait for completion, exchange over RDMA, and gate a fresh consumer CB via SharedEvent.
+    pub fn beginEventExchange(p: *Pair, q: mtl.Queue, cb: *mtl.CommandBuffer, bytes: usize) !Exchange {
+        raise();
         cb.commit();
+        cb.wait();
+        if (cb.failure()) |msg| {
+            std.log.err("pair rank {d}: GPU failure before exchange {d}: {s}", .{ p.rank, p.x + 1, msg });
+            return error.GpuFailure;
+        }
+        p.x += 1;
+        const x = p.x;
+        p.ep.writeSignalFrom(p.peer, p.l.send(x), p.l.recv(x), bytes, p.l.flags() + FLAG, x) catch |err| {
+            std.log.err("pair rank {d}: exchange {d} failed: {s}", .{ p.rank, x, @errorName(err) });
+            failure.note(p, err);
+            return err;
+        };
+        try p.reach(p.l.flags() + FLAG, x, .deadline);
+        if (p.land_ev) |ev| ev.set(x);
         cb.* = q.commandBuffer();
         if (p.land_ev) |ev| cb.waitFor(ev, x);
         return .{
@@ -337,11 +349,13 @@ pub const Pair = struct {
         var probe_at: u64 = 0;
         var landed: u64 = 0;
         while (!p.stop.load(.acquire)) {
-            const cur_flag = @atomicLoad(u64, p.word64(p.l.flags() + FLAG), .acquire);
-            if (cur_flag > landed) {
-                landed = cur_flag;
-                if (p.land_ev) |ev| ev.set(landed);
-                idle = 0;
+            if (p.queued.load(.acquire) != 0) {
+                const cur_flag = @atomicLoad(u64, p.word64(p.l.flags() + FLAG), .acquire);
+                if (cur_flag > landed) {
+                    landed = cur_flag;
+                    if (p.land_ev) |ev| ev.set(landed);
+                    idle = 0;
+                }
             }
             const next_x: u32 = @truncate(next_x64);
             const now = platform.c.mach_absolute_time();
