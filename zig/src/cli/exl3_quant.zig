@@ -223,7 +223,7 @@ fn isFloatWeightDtype(dt: st.DType) bool {
 
 /// Returns true for non-linear, routing, embedding, norm, or small gating projections kept in full precision.
 pub fn isSkippedLinear(name: []const u8) bool {
-    if (std.mem.eql(u8, name, "mlp.gate.weight") or std.mem.endsWith(u8, name, ".mlp.gate.weight")) return true;
+    if (std.mem.eql(u8, name, "output.weight") or std.mem.eql(u8, name, "mlp.gate.weight") or std.mem.endsWith(u8, name, ".mlp.gate.weight")) return true;
     const skip = [_][]const u8{
         "embed",            "wte",                "wpe",              "norm",
         "lm_head",          "rotary",             "vision",           "visual",
@@ -584,6 +584,7 @@ test "Qwen4 skip filters, min_dim=64, and stacked 3D MoE expert detection" {
         "model.layers.0.linear_attn.in_proj_b.weight",
         "model.layers.0.indexer.wq.weight",
         "model.ngram_embedding.weight",
+        "output.weight",
     }) |skipped| try std.testing.expect(!shouldQuantize(skipped, t2d));
 
     const t3d_gu: st.Tensor = .{ .dtype = .bf16, .rank = 3, .shape = .{ 4, 256, 128, 1, 1 }, .bytes = &.{} };

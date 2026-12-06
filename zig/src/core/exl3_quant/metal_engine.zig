@@ -492,7 +492,7 @@ pub const Quantizer = struct {
         const w_hat_slice = w_hat_buf.slice(f32, total);
         const use_blas = h_pad_slice != null and k_pad > 256 and builtin.os.tag == .macos;
         if (opts.refit_svh) {
-            if (use_blas) try refitSvhBlas(gpa, padded.data, w_hat_slice, sc.svh, k_pad, n_pad, h_pad_slice.?) else scales.refitSvh(padded.data, w_hat_slice, sc.svh, k_pad, n_pad, h_pad_slice);
+            if (use_blas) try refitSvhBlas(gpa, padded.data, w_hat_slice, sc.svh, k_pad, n_pad, k_orig, n_orig, h_pad_slice.?) else scales.refitSvh(padded.data, w_hat_slice, sc.svh, k_pad, n_pad, h_pad_slice);
         }
         const metrics = if (use_blas)
             try errorMetricsBlas(gpa, padded.data, w_hat_slice, k_pad, n_pad, k_orig, n_orig, h_pad_slice.?)
@@ -526,7 +526,7 @@ pub const Quantizer = struct {
     }
 };
 
-fn refitSvhBlas(gpa: std.mem.Allocator, w_orig: []const f32, w_hat: []f32, svh: []f16, k: usize, n: usize, h_kk: []const f64) !void {
+fn refitSvhBlas(gpa: std.mem.Allocator, w_orig: []const f32, w_hat: []f32, svh: []f16, k: usize, n: usize, k_orig: usize, n_orig: usize, h_kk: []const f64) !void {
     const wh_f64 = try gpa.alloc(f64, k * n);
     defer gpa.free(wh_f64);
     for (wh_f64, w_hat) |*d, s| d.* = s;
@@ -540,14 +540,14 @@ fn refitSvhBlas(gpa: std.mem.Allocator, w_orig: []const f32, w_hat: []f32, svh: 
     defer gpa.free(den);
     @memset(num, 0.0);
     @memset(den, 0.0);
-    for (0..k) |r| {
-        for (0..n) |c| {
+    for (0..k_orig) |r| {
+        for (0..n_orig) |c| {
             const p = hw[r * n + c];
             num[c] += @as(f64, w_orig[r * n + c]) * p;
             den[c] += wh_f64[r * n + c] * p;
         }
     }
-    for (0..n) |c| {
+    for (0..n_orig) |c| {
         if (!std.math.isFinite(num[c]) or !std.math.isFinite(den[c]) or den[c] <= 1.0e-18 or num[c] <= 0.0) continue;
         const old_f64: f64 = @floatCast(svh[c]);
         if (old_f64 == 0.0) continue;
@@ -572,7 +572,9 @@ fn errorMetricsBlas(gpa: std.mem.Allocator, w_orig: []const f32, w_hat: []const 
     const hw = try gpa.alloc(f64, active);
     defer gpa.free(hw);
 
-    for (0..k) |r| {
+    @memset(wo, 0.0);
+    @memset(dw, 0.0);
+    for (0..k_orig) |r| {
         for (0..n_orig) |c| {
             const wv: f64 = w_orig[r * n + c];
             wo[r * n_orig + c] = wv;
@@ -584,9 +586,9 @@ fn errorMetricsBlas(gpa: std.mem.Allocator, w_orig: []const f32, w_hat: []const 
 
     var num_sum: f64 = 0.0;
     var den_sum: f64 = 0.0;
-    for (dw, hd, wo, hw) |d, d_h, w, w_h| {
-        num_sum += d * d_h;
-        den_sum += w * w_h;
+    for (0..k_orig * n_orig) |i| {
+        num_sum += dw[i] * hd[i];
+        den_sum += wo[i] * hw[i];
     }
     const proxy_err = if (den_sum > 0.0) @sqrt(@max(num_sum, 0.0) / den_sum) else base.rel_err;
     return .{ .rel_err = base.rel_err, .proxy_err = proxy_err, .snr_db = base.snr_db };

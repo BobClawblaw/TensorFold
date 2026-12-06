@@ -222,7 +222,7 @@ pub export fn tf_exl3_quantize_layer(
         return switch (err) {
             error.OutOfMemory => -4,
             error.UnsupportedExl3Width => -2,
-            error.InvalidShape, error.InvalidDamping => -3,
+            error.InvalidShape, error.InvalidDamping, error.NonFiniteWeight => -3,
             else => -5,
         };
     };

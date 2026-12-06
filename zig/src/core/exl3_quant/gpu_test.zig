@@ -402,3 +402,23 @@ test "fast_sram 12-bit DDFSE quantizes 2b/3b/3.5b/4b/6b with circular unpack par
         try std.testing.expect(fast.stats.snr_db > exact.stats.snr_db - 2.0);
     }
 }
+
+test "C-ABI rejects non-finite weights cleanly without emitting corrupt outputs" {
+    const gpa = std.testing.allocator;
+    const ctx = c_api.tf_exl3_ctx_create(128) orelse return error.TestUnexpectedResult;
+    defer c_api.tf_exl3_ctx_destroy(ctx);
+
+    const w = try gpa.alloc(f32, 128 * 128);
+    defer gpa.free(w);
+    @memset(w, 0.01);
+    const opts = c_api.TfExl3Options{ .halves = 8, .codebook = 2, .transpose_nk = 0, .out_scales = 1, .refit_svh = 1 };
+
+    for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |bad| {
+        w[42] = bad;
+        var res: c_api.TfExl3Result = .{};
+        const rc = c_api.tf_exl3_quantize_layer(ctx, w.ptr, 128, 128, null, &opts, &res);
+        defer c_api.tf_exl3_free_result(&res);
+        try std.testing.expectEqual(@as(i32, -3), rc);
+        try std.testing.expect(res.trellis == null);
+    }
+}
