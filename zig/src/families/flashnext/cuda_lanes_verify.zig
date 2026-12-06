@@ -2,6 +2,7 @@
 const lanes = @import("lanes");
 const prompt = @import("cuda_prompt.zig");
 const mtp = @import("cuda_mtp.zig");
+const dflash2 = @import("cuda_dflash2.zig");
 const be = lanes.backend;
 
 /// Windows a shared pass takes at most (a round's streams).
@@ -11,6 +12,7 @@ const round_streams = 32;
 pub fn windows(self: anytype, wins: []const be.Window, out: []be.Verified, drafted: []const usize, row_ids: []const [mtp.max_rows]u32, cap: usize) !void {
     var seqs: [round_streams]*prompt.Seq = undefined;
     var ds: [round_streams]*mtp.Draft = undefined;
+    var dls: [round_streams]*dflash2.Lane = undefined;
     var idss: [round_streams][]const u32 = undefined;
     var at: usize = 0;
     while (at < drafted.len) {
@@ -22,8 +24,32 @@ pub fn windows(self: anytype, wins: []const be.Window, out: []be.Verified, draft
             const l = try self.lane(w.stream);
             seqs[n] = &l.seq;
             ds[n] = &l.draft.?;
+            if (comptime @hasField(@TypeOf(self.*), "dflash")) {
+                if (self.dflash != null) dls[n] = &l.dflash.?;
+            }
             idss[n] = row_ids[drafted[at + n]][0..w.rows()];
             rows += w.rows();
+        }
+        if (comptime @hasField(@TypeOf(self.*), "dflash")) {
+            if (self.dflash) |df| {
+                const tri = self.tri();
+                if (n == 1 or cap <= 1) {
+                    for (seqs[0..n], ds[0..n], dls[0..n], idss[0..n]) |q, d, dl, ids| try df.verify(@TypeOf(tri), tri, self.engine, self.stream, q, d, dl, ids);
+                } else try df.verifyMany(@TypeOf(tri), tri, self.engine, self.stream, seqs[0..n], ds[0..n], dls[0..n], idss[0..n], self.logits.ptr);
+                if (n > 1 and cap > 1) {
+                    var sms: [round_streams]?mtp.Sampling = undefined;
+                    var masks: [round_streams][]const u32 = undefined;
+                    var outputs: [round_streams][]u32 = undefined;
+                    for (drafted[at..][0..n], 0..) |wi, i| {
+                        sms[i] = wins[wi].stream.sampling;
+                        masks[i] = wins[wi].masks;
+                        outputs[i] = out[wi].sampled[0..wins[wi].rows()];
+                    }
+                    try df.drawsMany(self.stream, self.logits.ptr, ds[0..n], sms[0..n], masks[0..n], outputs[0..n]);
+                } else for (drafted[at..][0..n], ds[0..n]) |wi, d| try df.draws(self.stream, d, wins[wi].stream.sampling, wins[wi].masks, out[wi].sampled[0..wins[wi].rows()]);
+                at += n;
+                continue;
+            }
         }
         if (n == 1 or cap <= 1) {
             // TF_FLASHNEXT_GRAPH_TAIL: draws' own condition for its row best, known before the pass

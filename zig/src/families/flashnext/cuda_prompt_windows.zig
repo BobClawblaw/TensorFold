@@ -20,11 +20,16 @@ pub fn forwardGraph(e: *Engine, comptime Tri: type, p: *batch.Pass(Tri), seq: *S
     return true;
 }
 
-/// A stream's window in a shared pass: its rows, and where its rollback rows, hidden rows and scores go (0: none).
-pub const Window = struct { seq: *Seq, ids: []const u32, keep: ?*const batch.Keep = null, streams: u64 = 0, logits: u64 = 0 };
+/// A stream's window in a shared pass: its rows, and where its rollback rows, hidden rows, taps and scores go (0: none).
+pub const Window = struct { seq: *Seq, ids: []const u32, keep: ?*const batch.Keep = null, streams: u64 = 0, logits: u64 = 0, taps: u64 = 0 };
 
 /// Several streams' windows in one batched pass, each row's bits its lone pass's; `out` holds every row's scores.
 pub fn windows(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Window, out: u64) !void {
+    return windowsWithTaps(e, Tri, tri, wins, out, .{});
+}
+
+/// Shared verify windows with optional target hidden-state taps for an external drafter (e.g. DFlash2).
+pub fn windowsWithTaps(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Window, out: u64, taps: batch.Taps) !void {
     if (wins.len == 0) return error.UnexpectedTensor;
     var total: usize = 0;
     var cap: usize = 0;
@@ -47,7 +52,7 @@ pub fn windows(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Window, o
     const scores = try e.reserveScores(cap, s.cap);
     var at: usize = 0;
     for (wins, lanes) |w, *l| {
-        l.* = .{ .seq = w.seq.view(scores), .pos = w.seq.fed, .rows = w.ids.len, .keep = w.keep, .streams = w.streams, .logits = w.logits };
+        l.* = .{ .seq = w.seq.view(scores), .pos = w.seq.fed, .rows = w.ids.len, .keep = w.keep, .streams = w.streams, .logits = w.logits, .taps = w.taps };
         @memcpy(ids[at..][0..w.ids.len], w.ids);
         @memset(untaught[at..][0..w.ids.len], w.seq.untaught);
         at += w.ids.len;
@@ -65,7 +70,7 @@ pub fn windows(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Window, o
         .m = if (reads == .none) e.shipped() else e.model(),
         .seq = lanes[0].seq,
         .lanes = lanes,
-        .hooks = .{ .logits = .all, .logits_out = out },
+        .hooks = .{ .logits = .all, .logits_out = out, .taps = taps },
     };
     const media = for (wins) |w| {
         if (w.seq.media != null) break true;
@@ -73,7 +78,7 @@ pub fn windows(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Window, o
     if (window_graph.enabled() and reads == .none and p.m.pocket == null and e.collective == null and !media) {
         // on one GPU: staged, then the pass as a graph keyed by every lane's buffers
         const attn = @import("cuda_batch_lanes.zig").useAttn(&p, ids.len);
-        const key = window_graph.SharedKey.init(lanes, s, scores, @intFromPtr(p.m.layers.ptr), out, attn);
+        const key = window_graph.SharedKey.initTaps(lanes, s, scores, @intFromPtr(p.m.layers.ptr), out, attn, taps);
         try window_graph.stageWindow(&p, ids, 0);
         try e.graphs.shared.run(e.gpa, e.stream.*, key, window_graph.Chunk(batch.Pass(Tri)){ .p = &p, .ids = ids, .pos0 = 0 });
     } else try p.chunk(ids, 0, null);

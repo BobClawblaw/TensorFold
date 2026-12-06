@@ -427,6 +427,7 @@ pub const Engine = struct {
             e.ngram.warmAhead(ids, at + n, @min(ids.len, at + n + s.cap));
             p.hooks.logits = if (last) hooks.logits else .none;
             p.hooks.streams = if (hooks.streams != 0) hooks.streams + at * wide * 2 else 0;
+            p.hooks.taps.dst = if (hooks.taps.dst != 0) hooks.taps.dst + at * @as(usize, hooks.taps.count) * dims * 2 else 0;
             try p.chunk(ids[at..][0..n], seq.fed + at, if (last and hooks.logits != .none and hooks.host_logits) seq.logits else null);
             at += n;
         }
@@ -437,6 +438,7 @@ pub const Engine = struct {
     /// A stream's window in a shared pass and the pass over several (cuda_prompt_windows.zig).
     pub const Window = @import("cuda_prompt_windows.zig").Window;
     pub const windows = @import("cuda_prompt_windows.zig").windows;
+    pub const windowsWithTaps = @import("cuda_prompt_windows.zig").windowsWithTaps;
 
     /// One decode round: each of `seqs` takes its token of `ids` in one batched pass; scores as if alone.
     pub fn round(e: *Engine, comptime Tri: type, tri: Tri, seqs: []const *Seq, ids: []const u32, out: u64) !void {

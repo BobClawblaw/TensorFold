@@ -137,6 +137,16 @@ comptime {
     std.debug.assert(layers_n <= 64); // MoeAdd.layers holds a bit a layer
 }
 
+/// Target layer taps captured for an external drafter (e.g. DFlash2): `s.mixed` [rows, dims] bf16 at each layer.
+pub const max_taps: usize = 8;
+pub const Taps = struct {
+    /// Device [rows, count * dims] bf16 for solo passes (multi-lane passes write each lane's `Lane.taps`); 0: none.
+    dst: u64 = 0,
+    /// 0-based pass layer index to capture `s.mixed` at (after `attn_hc` readout, i.e. `target_layer_id + 1`).
+    layers: [max_taps]u16 = @splat(0xffff),
+    count: u8 = 0,
+};
+
 /// A caller's view into the pass. Without any, the pass is the server's prompt pass.
 pub const Hooks = struct {
     logits: Logits = .last,
@@ -145,6 +155,8 @@ pub const Hooks = struct {
     keep: ?*Keep = null,
     /// Device [rows, wide] bf16: every row's streams after the last MoE write-back (the MTP head's input); 0: none.
     streams: u64 = 0,
+    /// Target hidden-state taps for an external drafter (e.g. DFlash2); count 0: none.
+    taps: Taps = .{},
     /// A training pass's adds to each layer's MoE output, in place of the model's own (Model.pocket).
     moe_add: ?MoeAdd = null,
     /// The rows are prompt tokens (a fill), not a decode or verify window.
@@ -540,8 +552,8 @@ pub const SeqState = struct {
 pub const scoreStride = sizes.scoreStride;
 pub const scoreBytes = sizes.scoreBytes;
 
-/// One stream's rows in a shared pass from `pos` on its own caches, and its window's rollback, hidden rows and scores.
-pub const Lane = struct { seq: SeqState, pos: usize, rows: usize = 1, keep: ?*const Keep = null, streams: u64 = 0, logits: u64 = 0 };
+/// One stream's rows in a shared pass from `pos` on its own caches, and its window's rollback, hidden rows, taps and scores.
+pub const Lane = struct { seq: SeqState, pos: usize, rows: usize = 1, keep: ?*const Keep = null, streams: u64 = 0, logits: u64 = 0, taps: u64 = 0 };
 
 /// The engine's resident weights the pass reads.
 pub const Model = struct {

@@ -74,6 +74,8 @@ pub const Keep = parts.Keep;
 pub const Span = parts.Span;
 pub const MoeAdd = parts.MoeAdd;
 pub const pocket_stride = parts.pocket_stride;
+pub const max_taps = parts.max_taps;
+pub const Taps = parts.Taps;
 pub const Hooks = parts.Hooks;
 pub const Mark = parts.Mark;
 pub const max_marks = parts.max_marks;
@@ -542,6 +544,23 @@ pub fn Pass(comptime Tri: type) type {
                 } else {
                     try self.writeback(0, n);
                     try self.readoutKeep(lw.attn_hc, 0, n, keep.attn_hc);
+                }
+                if (self.hooks.taps.count > 0) {
+                    const tc: usize = self.hooks.taps.count;
+                    const pitch = tc * dims;
+                    for (0..tc) |ti| {
+                        if (self.hooks.taps.layers[ti] == layer) {
+                            if (self.lanes.len > 0) {
+                                var row0: usize = 0;
+                                for (self.lanes) |l| {
+                                    if (l.taps != 0) try self.copyCols(s.mixed + row0 * dims * 2, dims, l.taps + ti * dims * 2, pitch, dims, l.rows);
+                                    row0 += l.rows;
+                                }
+                            } else if (self.hooks.taps.dst != 0) {
+                                try self.copyCols(s.mixed, dims, self.hooks.taps.dst + ti * dims * 2, pitch, dims, n);
+                            }
+                        }
+                    }
                 }
                 self.zero_slices = zs.usable(self.s.part_zero, keep.mix_branch, self.m.collective != null, lw.out.native != null);
                 if (lw.linear) {
