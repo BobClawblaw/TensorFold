@@ -38,7 +38,7 @@ pub fn encode(
     const qk_scale: f32 = if (l.is_local) 0.0 else ref.qkScale(c.global_attention_scale);
 
     // 1. Attention: wqkv -> QK-norm + RoPE/NoPE -> Flash GQA -> wo (TP=2 row-sharded -> FP32 partial)
-    K.bf16LinearMode(enc, s.normed_bf16, 0, l.wqkv, 0, s.qkv_bf16, 0, rows, H, qkv_stride, false, is_prefill);
+    K.denseLinearMode(enc, s.normed_bf16, 0, l.wqkv, s.qkv_bf16, 0, rows, H, qkv_stride, false, is_prefill);
     enc.barrier();
 
     const k_buf = if (l.is_local) kv.local_k else kv.global_k;
@@ -95,7 +95,7 @@ pub fn encode(
 
     // 2. Output projection wo -> s.delta_f32 (+ INT16 pack on 2-Mac) + Spherical Residual Boundary 1 -> ffn_norm
     const row_bytes = kn.packedRowBytes(H);
-    K.bf16LinearMode(enc, s.attn_out_bf16, 0, l.wo, 0, s.delta_f32, 0, rows, qh * hd, H, true, is_prefill);
+    K.denseLinearMode(enc, s.attn_out_bf16, 0, l.wo, s.delta_f32, 0, rows, qh * hd, H, true, is_prefill);
     enc.barrier();
 
     if (pair) |p| {
@@ -131,7 +131,7 @@ pub fn encode(
     // 3. Feed-Forward: L0 Dense ReLU^2 (TP=2) or L1..L63 MoE (EP=2) + Shared Expert (TP=2)
     if (!l.is_moe) {
         const dense_w = c.denseCols(world, rank).len();
-        K.bf16LinearMode(enc, s.normed_bf16, 0, l.ffn_up, 0, s.dense_act_bf16, 0, rows, H, dense_w, false, is_prefill);
+        K.denseLinearMode(enc, s.normed_bf16, 0, l.ffn_up, s.dense_act_bf16, 0, rows, H, dense_w, false, is_prefill);
         enc.barrier();
         const cnt: u32 = rows * dense_w;
         enc.setPipeline(K.relu2);
@@ -141,7 +141,7 @@ pub fn encode(
         enc.dispatchThreads(.{ .width = cnt }, .{ .width = 256 });
         enc.barrier();
 
-        K.bf16LinearMode(enc, s.dense_act_bf16, 0, l.ffn_down, 0, s.delta_f32, 0, rows, dense_w, H, true, is_prefill);
+        K.denseLinearMode(enc, s.dense_act_bf16, 0, l.ffn_down, s.delta_f32, 0, rows, dense_w, H, true, is_prefill);
         enc.barrier();
 
         if (pair) |p| {
@@ -205,7 +205,7 @@ pub fn encode(
             enc.barrier();
         },
         .mxfp4 => |*mm| {
-            K.bf16LinearMode(enc, s.normed_bf16, 0, l.ffn_up, 0, s.dense_act_bf16, 0, rows, H, sh_w, false, is_prefill);
+            K.denseLinearMode(enc, s.normed_bf16, 0, l.ffn_up, s.dense_act_bf16, 0, rows, H, sh_w, false, is_prefill);
             enc.setPipeline(K.mxfp4_routed);
             enc.setBuffer(s.normed_bf16, 0, 0);
             enc.setBuffer(mm.up_blocks, 0, 1);
@@ -223,7 +223,7 @@ pub fn encode(
             enc.dispatchThreads(.{ .width = sh_cnt }, .{ .width = 256 });
             enc.barrier();
 
-            K.bf16LinearMode(enc, s.dense_act_bf16, 0, l.ffn_down, 0, s.shared_f32, 0, rows, sh_w, H, true, is_prefill);
+            K.denseLinearMode(enc, s.dense_act_bf16, 0, l.ffn_down, s.shared_f32, 0, rows, sh_w, H, true, is_prefill);
             enc.setPipeline(K.mxfp4_routed);
             enc.setBuffer(s.moe_act_bf16, 0, 0);
             enc.setBuffer(mm.down_blocks, 0, 1);
@@ -317,12 +317,13 @@ fn encodeExl3Pair(
     const H: u32 = c.hidden_size;
     const inter: u32 = c.moe_intermediate_size;
     const pairs: u32 = rows * c.num_experts_per_tok;
-    const sel = K.selectExl3Pipe(xm.fast10, rows);
+    const sel_up = K.selectExl3Pipe(xm.up_fast, rows);
+    const sel_dn = K.selectExl3Pipe(xm.dn_fast, rows);
     const up_exp = xm.upExperts(c);
     const dn_exp = xm.downExperts(c);
     const sc: exl3.View = .{ .buffer = s.exl3_scratch };
-    const up_ind_off: usize = if (sel.prefill_tiled) 32 else 0;
-    const dn_ind_off: usize = if (sel.prefill_tiled) 48 else 16;
+    const up_ind_off: usize = if (sel_up.prefill_tiled) 32 else 0;
+    const dn_ind_off: usize = if (sel_dn.prefill_tiled) 48 else 16;
 
     // Overlap CSR grouping with up-projection input Hadamard rotation (disjoint outputs).
     enc.setPipeline(K.exl3_group);
@@ -335,14 +336,14 @@ fn encodeExl3Pair(
 
     // Overlap routed up_proj with shared expert ffn_up (fills GPU cores at small batch widths).
     const up_sums_off: usize = ((@as(usize, pairs) * H * 2) + 15) & ~@as(usize, 15);
-    enc.setPipeline(sel.pipe);
+    enc.setPipeline(sel_up.pipe);
     enc.setBuffer(s.exl3_scratch, 0, 0);
     enc.setBuffer(up_exp.descriptors.buffer, up_exp.descriptors.offset, 1);
     enc.setBuffer(s.moe_group, 0, 2);
     enc.setBuffer(s.exl3_scratch, up_sums_off, 3);
     enc.setValue(kn.Exl3MatArgs{ .k = H, .n = inter }, 4);
-    enc.dispatchIndirect(s.moe_group, up_ind_off, .{ .width = sel.tg });
-    K.bf16LinearMode(enc, s.normed_bf16, 0, l.ffn_up, 0, s.dense_act_bf16, 0, rows, H, sh_w, false, is_prefill);
+    enc.dispatchIndirect(s.moe_group, up_ind_off, .{ .width = sel_up.tg });
+    K.denseLinearMode(enc, s.normed_bf16, 0, l.ffn_up, s.dense_act_bf16, 0, rows, H, sh_w, false, is_prefill);
     enc.barrier();
 
     if (inter <= H) {
@@ -380,14 +381,14 @@ fn encodeExl3Pair(
 
     // Overlap routed down_proj with shared expert ffn_down (disjoint output buffers).
     const dn_sums_off: usize = ((@as(usize, pairs) * inter * 2) + 15) & ~@as(usize, 15);
-    enc.setPipeline(sel.pipe);
+    enc.setPipeline(sel_dn.pipe);
     enc.setBuffer(s.exl3_scratch, 0, 0);
     enc.setBuffer(dn_exp.descriptors.buffer, dn_exp.descriptors.offset, 1);
     enc.setBuffer(s.moe_group, 0, 2);
     enc.setBuffer(s.exl3_scratch, dn_sums_off, 3);
     enc.setValue(kn.Exl3MatArgs{ .k = inter, .n = H }, 4);
-    enc.dispatchIndirect(s.moe_group, dn_ind_off, .{ .width = sel.tg });
-    K.bf16LinearMode(enc, s.dense_act_bf16, 0, l.ffn_down, 0, s.shared_f32, 0, rows, sh_w, H, true, is_prefill);
+    enc.dispatchIndirect(s.moe_group, dn_ind_off, .{ .width = sel_dn.tg });
+    K.denseLinearMode(enc, s.dense_act_bf16, 0, l.ffn_down, s.shared_f32, 0, rows, sh_w, H, true, is_prefill);
     enc.barrier();
     return dn_sums_off;
 }

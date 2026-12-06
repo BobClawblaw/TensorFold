@@ -35,6 +35,7 @@ pub const Config = struct {
     bos_token_id: u32 = 2,
     eos_token_id: u32 = 1,
     quant: QuantFormat = .bf16,
+    dense_q8: bool = false,
 
     pub fn isLocalLayer(c: *const Config, li: usize) bool {
         return ((li + 1) % @max(@as(usize, 1), c.global_attention_every_n_layers)) != 0;
@@ -169,6 +170,11 @@ pub const Config = struct {
                     } else if (std.mem.eql(u8, qm, "exl3")) {
                         c.quant = .exl3;
                     } else return error.UnsupportedQuantization;
+                }
+                if (strField(qv.object, "dense_quant")) |dq| {
+                    if (std.mem.eql(u8, dq, "q8_64")) {
+                        c.dense_q8 = true;
+                    } else if (!std.mem.eql(u8, dq, "bf16")) return error.UnsupportedQuantization;
                 }
             }
         }

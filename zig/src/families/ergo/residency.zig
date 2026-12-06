@@ -3,7 +3,7 @@ const std = @import("std");
 const mtl = @import("metal");
 
 fn appendLayer(a: std.mem.Allocator, list: *std.ArrayList(mtl.Buffer), l: anytype) !void {
-    try list.appendSlice(a, &.{ l.norms_buf, l.wqkv, l.wo, l.ffn_up, l.ffn_down });
+    try list.appendSlice(a, &.{ l.norms_buf, l.wqkv.buffer(), l.wo.buffer(), l.ffn_up.buffer(), l.ffn_down.buffer() });
     switch (l.routed) {
         .none => {},
         .exl3 => |x| try list.appendSlice(a, &.{ x.up_buf, x.up_desc, x.down_buf, x.down_desc }),
@@ -14,7 +14,7 @@ fn appendLayer(a: std.mem.Allocator, list: *std.ArrayList(mtl.Buffer), l: anytyp
 pub fn hold(e: anytype, io: std.Io, limit: ?u64) !void {
     var list: std.ArrayList(mtl.Buffer) = .empty;
     defer list.deinit(e.gpa);
-    try mtl.resident.fields.append(e.gpa, &list, &e.m.vocab);
+    try list.appendSlice(e.gpa, &.{ e.m.vocab.embed, e.m.vocab.final_norm, e.m.vocab.lm_head.buffer() });
     for (e.m.layers) |*l| try appendLayer(e.gpa, &list, l);
     try mtl.resident.fields.append(e.gpa, &list, &e.m.kv);
     try mtl.resident.fields.append(e.gpa, &list, &e.m.scratch);

@@ -3,8 +3,37 @@ const std = @import("std");
 const mtl = @import("metal");
 const exl3 = @import("../../core/exl3_projection.zig");
 const cfg = @import("config.zig");
+const q8 = @import("q8.zig");
 const ref = @import("ref.zig");
 const sr = @import("shard_reader.zig");
+
+pub const Exl3FastKind = enum(u8) {
+    none = 0,
+    mul1_10 = 1,
+    mcg_8 = 2,
+    mul1_8 = 3,
+    mul1_7 = 4,
+    mcg_6 = 5,
+    mul1_6 = 6,
+
+    pub fn from(halves: u16, cb: exl3.format.Codebook) Exl3FastKind {
+        return switch (cb) {
+            .mul1 => switch (halves) {
+                10 => .mul1_10,
+                8 => .mul1_8,
+                7 => .mul1_7,
+                6 => .mul1_6,
+                else => .none,
+            },
+            .mcg => switch (halves) {
+                8 => .mcg_8,
+                6 => .mcg_6,
+                else => .none,
+            },
+            else => .none,
+        };
+    }
+};
 
 const align64 = struct {
     fn of(n: usize) usize {
@@ -20,7 +49,8 @@ pub const Exl3Moe = struct {
     local_count: u32,
     e_lo: u32,
     e_hi: u32,
-    fast10: bool = false,
+    up_fast: Exl3FastKind = .none,
+    dn_fast: Exl3FastKind = .none,
 
     pub fn upExperts(m: *const Exl3Moe, c: *const cfg.Config) exl3.Experts {
         return .{ .descriptors = .{ .buffer = m.up_desc }, .count = m.local_count, .k = c.hidden_size, .n = c.moe_intermediate_size };
@@ -87,11 +117,11 @@ pub const VocabWeights = struct {
     embed: mtl.Buffer,
     embed_f32: bool,
     final_norm: mtl.Buffer,
-    lm_head: mtl.Buffer,
+    lm_head: q8.DenseWeight,
     vocab_part: cfg.Part,
 
     pub fn bytes(v: *const VocabWeights) u64 {
-        return v.embed.length() + v.final_norm.length() + v.lm_head.length();
+        return v.embed.length() + v.final_norm.length() + v.lm_head.bytes();
     }
     pub fn deinit(v: *VocabWeights) void {
         v.embed.deinit();
@@ -118,15 +148,15 @@ pub const LayerWeights = struct {
     shared_norm_off: usize = 0,
     expert_norm_off: usize = 0,
     gate_t_off: usize = 0,
-    wqkv: mtl.Buffer,
-    wo: mtl.Buffer,
-    /// Layer 0 dense (up/down) or MoE shared expert (shared_up/shared_down), TP=2 sliced [out, in] BF16.
-    ffn_up: mtl.Buffer,
-    ffn_down: mtl.Buffer,
+    wqkv: q8.DenseWeight,
+    wo: q8.DenseWeight,
+    /// Layer 0 dense (up/down) or MoE shared expert (shared_up/shared_down), TP=2 sliced [out, in] BF16 or Q8/64.
+    ffn_up: q8.DenseWeight,
+    ffn_down: q8.DenseWeight,
     routed: RoutedWeights = .none,
 
     pub fn bytes(l: *const LayerWeights) u64 {
-        return l.norms_buf.length() + l.wqkv.length() + l.wo.length() + l.ffn_up.length() + l.ffn_down.length() + l.routed.bytes();
+        return l.norms_buf.length() + l.wqkv.bytes() + l.wo.bytes() + l.ffn_up.bytes() + l.ffn_down.bytes() + l.routed.bytes();
     }
     pub fn deinit(l: *LayerWeights) void {
         l.norms_buf.deinit();
@@ -153,13 +183,18 @@ pub fn loadVocab(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.Shard
 
     const head_loc = ck.getOptional("output.weight") orelse try ck.get("lm_head.weight");
     const vp = c.vocabRange(world, rank);
-    const head_bytes = @as(usize, vp.len()) * c.hidden_size * 2;
-    const head_buf = try device.buffer(align64(head_bytes), opts);
-    errdefer head_buf.deinit();
-    const row_bytes = @as(usize, c.hidden_size) * 2;
-    try ck.readSlice(head_loc, @as(u64, vp.lo) * row_bytes, head_buf.contents()[0..head_bytes]);
+    const lm_head: q8.DenseWeight = if (c.dense_q8 and head_loc.dtype == .bf16 and (c.hidden_size % q8.group_size) == 0)
+        .{ .q8 = try q8.loadRowSliceBf16AsQ8(gpa, device, ck, head_loc, vp.lo, vp.len(), c.hidden_size) }
+    else blk: {
+        const head_bytes = @as(usize, vp.len()) * c.hidden_size * 2;
+        const head_buf = try device.buffer(align64(head_bytes), opts);
+        errdefer head_buf.deinit();
+        const row_bytes = @as(usize, c.hidden_size) * 2;
+        try ck.readSlice(head_loc, @as(u64, vp.lo) * row_bytes, head_buf.contents()[0..head_bytes]);
+        break :blk .{ .bf16 = head_buf };
+    };
 
-    return .{ .embed = emb_buf, .embed_f32 = embed_f32, .final_norm = norm_buf, .lm_head = head_buf, .vocab_part = vp };
+    return .{ .embed = emb_buf, .embed_f32 = embed_f32, .final_norm = norm_buf, .lm_head = lm_head, .vocab_part = vp };
 }
 
 pub fn loadLayer(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.ShardReader, c: *const cfg.Config, li: usize, world: u32, rank: u32) !LayerWeights {
@@ -193,48 +228,65 @@ pub fn loadLayer(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.Shard
     const post_ffn_norm_off = try putLayerF32(gpa, ck, nbuf, &off, &kbuf, prefix, li, "post_ffn_norm.weight", H);
     const post_ffn_scale_off = try putLayerF32(gpa, ck, nbuf, &off, &kbuf, prefix, li, "post_ffn_residual.scale", H);
 
-    // TP=2 sliced wqkv [local_q + local_k + local_v, H] BF16
+    // TP=2 sliced wqkv [local_q + local_k + local_v, H] BF16 or Q8/64
     const qh = c.qHeads(world, rank);
     const kvh = c.kvHeads(world, rank);
     const q_rows = @as(usize, qh.len()) * hd;
     const kv_rows = @as(usize, kvh.len()) * hd;
-    const wqkv_buf = try device.buffer(align64((q_rows + 2 * kv_rows) * H * 2), opts);
-    errdefer wqkv_buf.deinit();
+    const qkv_rows = q_rows + 2 * kv_rows;
+    var wqkv_w: q8.DenseWeight = undefined;
     {
+        const raw = try gpa.alloc(u16, qkv_rows * H);
+        defer gpa.free(raw);
         const loc = try getLayer(ck, &kbuf, prefix, li, "attention.wqkv.weight");
         const row_b = H * 2;
-        const dst = wqkv_buf.contents();
+        const dst = std.mem.sliceAsBytes(raw);
         const q_src = @as(u64, qh.lo) * hd * row_b;
         const k_base = @as(u64, c.num_attention_heads) * hd;
         const v_base = k_base + @as(u64, c.num_key_value_heads) * hd;
         try ck.readSlice(loc, q_src, dst[0 .. q_rows * row_b]);
         try ck.readSlice(loc, (k_base + @as(u64, kvh.lo) * hd) * row_b, dst[q_rows * row_b ..][0 .. kv_rows * row_b]);
         try ck.readSlice(loc, (v_base + @as(u64, kvh.lo) * hd) * row_b, dst[(q_rows + kv_rows) * row_b ..][0 .. kv_rows * row_b]);
+        wqkv_w = try packDense(device, c.dense_q8, raw, @intCast(qkv_rows), @intCast(H));
     }
+    errdefer wqkv_w.deinit();
 
-    // TP=2 row-sharded wo [H, q_rows] BF16 (slices columns [qh.lo*hd .. qh.hi*hd) of each row)
-    const wo_buf = try device.buffer(align64(H * q_rows * 2), opts);
-    errdefer wo_buf.deinit();
-    try readColsBf16(gpa, ck, try getLayer(ck, &kbuf, prefix, li, "attention.wo.weight"), H, @as(usize, c.num_attention_heads) * hd, @as(usize, qh.lo) * hd, q_rows, wo_buf.contents());
+    // TP=2 row-sharded wo [H, q_rows] BF16 or Q8/64
+    var wo_w: q8.DenseWeight = undefined;
+    {
+        const raw = try gpa.alloc(u16, H * q_rows);
+        defer gpa.free(raw);
+        try readColsBf16(gpa, ck, try getLayer(ck, &kbuf, prefix, li, "attention.wo.weight"), H, @as(usize, c.num_attention_heads) * hd, @as(usize, qh.lo) * hd, q_rows, std.mem.sliceAsBytes(raw).ptr);
+        wo_w = try packDense(device, c.dense_q8, raw, @intCast(H), @intCast(q_rows));
+    }
+    errdefer wo_w.deinit();
 
     var router_bias_off: usize = 0;
     var shared_norm_off: usize = 0;
     var expert_norm_off: usize = 0;
     var gate_t_off: usize = 0;
-    var ffn_up: mtl.Buffer = undefined;
-    var ffn_down: mtl.Buffer = undefined;
+    var ffn_up: q8.DenseWeight = undefined;
+    var ffn_down: q8.DenseWeight = undefined;
     var routed: RoutedWeights = .none;
 
     if (!is_moe) {
         const dp = c.denseCols(world, rank);
         const up_loc = getLayerOpt(ck, &kbuf, prefix, li, "feed_forward.up.weight") orelse try getLayer(ck, &kbuf, prefix, li, "feed_forward.up_proj.weight");
         const dn_loc = getLayerOpt(ck, &kbuf, prefix, li, "feed_forward.down.weight") orelse try getLayer(ck, &kbuf, prefix, li, "feed_forward.down_proj.weight");
-        ffn_up = try device.buffer(align64(@as(usize, dp.len()) * H * 2), opts);
+        {
+            const raw = try gpa.alloc(u16, @as(usize, dp.len()) * H);
+            defer gpa.free(raw);
+            try ck.readSlice(up_loc, @as(u64, dp.lo) * H * 2, std.mem.sliceAsBytes(raw));
+            ffn_up = try packDense(device, c.dense_q8, raw, dp.len(), @intCast(H));
+        }
         errdefer ffn_up.deinit();
-        try ck.readSlice(up_loc, @as(u64, dp.lo) * H * 2, ffn_up.contents()[0 .. @as(usize, dp.len()) * H * 2]);
-        ffn_down = try device.buffer(align64(H * dp.len() * 2), opts);
+        {
+            const raw = try gpa.alloc(u16, H * dp.len());
+            defer gpa.free(raw);
+            try readColsBf16(gpa, ck, dn_loc, H, c.first_dense_intermediate_size, dp.lo, dp.len(), std.mem.sliceAsBytes(raw).ptr);
+            ffn_down = try packDense(device, c.dense_q8, raw, @intCast(H), dp.len());
+        }
         errdefer ffn_down.deinit();
-        try readColsBf16(gpa, ck, dn_loc, H, c.first_dense_intermediate_size, dp.lo, dp.len(), ffn_down.contents());
     } else {
         router_bias_off = try putLayerF32(gpa, ck, nbuf, &off, &kbuf, prefix, li, "feed_forward.router_bias", c.num_experts);
         shared_norm_off = try putLayerF32(gpa, ck, nbuf, &off, &kbuf, prefix, li, "feed_forward.shared_expert_output_norm.scale", H);
@@ -259,14 +311,20 @@ pub fn loadLayer(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.Shard
         const sp = c.sharedCols(world, rank);
         const sup_loc = getLayerOpt(ck, &kbuf, prefix, li, "feed_forward.shared_up_proj") orelse try getLayer(ck, &kbuf, prefix, li, "feed_forward.shared_up_proj.weight");
         const sdn_loc = getLayerOpt(ck, &kbuf, prefix, li, "feed_forward.shared_down_proj") orelse try getLayer(ck, &kbuf, prefix, li, "feed_forward.shared_down_proj.weight");
-        ffn_up = try device.buffer(align64(@as(usize, sp.len()) * H * 2), opts);
+        {
+            const raw = try gpa.alloc(u16, @as(usize, sp.len()) * H);
+            defer gpa.free(raw);
+            try readTransposedSliceBf16(gpa, ck, sup_loc, H, c.shared_intermediate_size, sp.lo, sp.len(), raw);
+            ffn_up = try packDense(device, c.dense_q8, raw, sp.len(), @intCast(H));
+        }
         errdefer ffn_up.deinit();
-        // Transpose [H, S] -> [S, H] taking output rows [sp.lo..sp.hi)
-        try readTransposedSliceBf16(gpa, ck, sup_loc, H, c.shared_intermediate_size, sp.lo, sp.len(), ffn_up.slice(u16, @as(usize, sp.len()) * H));
-        ffn_down = try device.buffer(align64(H * sp.len() * 2), opts);
+        {
+            const raw = try gpa.alloc(u16, H * sp.len());
+            defer gpa.free(raw);
+            try readTransposedRowsBf16(gpa, ck, sdn_loc, c.shared_intermediate_size, H, sp.lo, sp.len(), raw);
+            ffn_down = try packDense(device, c.dense_q8, raw, @intCast(H), sp.len());
+        }
         errdefer ffn_down.deinit();
-        // Transpose [S, H] taking input rows [sp.lo..sp.hi) -> [H, sp.len()]
-        try readTransposedRowsBf16(gpa, ck, sdn_loc, c.shared_intermediate_size, H, sp.lo, sp.len(), ffn_down.slice(u16, H * sp.len()));
 
         routed = switch (c.quant) {
             .exl3 => .{ .exl3 = try loadExl3Moe(gpa, device, ck, c, prefix, li, ep) },
@@ -293,8 +351,8 @@ pub fn loadLayer(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.Shard
         .shared_norm_off = shared_norm_off,
         .expert_norm_off = expert_norm_off,
         .gate_t_off = gate_t_off,
-        .wqkv = wqkv_buf,
-        .wo = wo_buf,
+        .wqkv = wqkv_w,
+        .wo = wo_w,
         .ffn_up = ffn_up,
         .ffn_down = ffn_down,
         .routed = routed,
@@ -316,19 +374,39 @@ fn loadExl3Moe(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.ShardRe
         .local_count = ep.len(),
         .e_lo = ep.lo,
         .e_hi = ep.hi,
-        .fast10 = up.fast10 and dn.fast10,
+        .up_fast = up.fast,
+        .dn_fast = dn.fast,
     };
 }
 
-fn loadExl3Group(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.ShardReader, prefix: []const u8, li: usize, proj: []const u8, k: usize, n: usize, ep: cfg.Part) !struct { buf: mtl.Buffer, desc: mtl.Buffer, fast10: bool } {
+fn packDense(device: mtl.Device, use_q8: bool, raw: []const u16, rows: u32, cols: u32) !q8.DenseWeight {
+    if (use_q8 and (cols % q8.group_size) == 0) return .{ .q8 = try q8.quantizeBf16Slice(device, raw, rows, cols) };
+    const opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
+    const bytes_n = raw.len * 2;
+    const buf = try device.buffer(align64(bytes_n), opts);
+    errdefer buf.deinit();
+    @memcpy(buf.contents()[0..bytes_n], std.mem.sliceAsBytes(raw));
+    return .{ .bf16 = buf };
+}
+
+fn loadExl3Group(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.ShardReader, prefix: []const u8, li: usize, proj: []const u8, k: usize, n: usize, ep: cfg.Part) !struct { buf: mtl.Buffer, desc: mtl.Buffer, fast: Exl3FastKind } {
     var kbuf: [224]u8 = undefined;
     const kt = k / 16;
     const nt = n / 16;
     var total_bytes: usize = 0;
     var max_trellis: usize = 0;
+    var group_fast: ?Exl3FastKind = null;
     for (ep.lo..ep.hi) |e| {
         const t = try ck.get(try std.fmt.bufPrint(&kbuf, "{s}layers.{d}.feed_forward.{s}.{d}.trellis", .{ prefix, li, proj, e }));
         if (t.dtype != .i16 or t.rank != 3 or t.shape[0] != kt or t.shape[1] != nt) return error.UnexpectedTensor;
+        const cb: exl3.format.Codebook = if (ck.getOptional(try std.fmt.bufPrint(&kbuf, "{s}layers.{d}.feed_forward.{s}.{d}.mul1", .{ prefix, li, proj, e })) != null)
+            .mul1
+        else if (ck.getOptional(try std.fmt.bufPrint(&kbuf, "{s}layers.{d}.feed_forward.{s}.{d}.mcg", .{ prefix, li, proj, e })) != null)
+            .mcg
+        else
+            .inst3;
+        const fk: Exl3FastKind = if ((nt & 1) == 0 and (k % 256) == 0) Exl3FastKind.from(@intCast(t.shape[2] / 8), cb) else .none;
+        group_fast = if (group_fast) |prev| (if (prev == fk) prev else .none) else fk;
         total_bytes = align64(total_bytes) + t.len;
         if (t.len > max_trellis) max_trellis = t.len;
         const su = try ck.get(try std.fmt.bufPrint(&kbuf, "{s}layers.{d}.feed_forward.{s}.{d}.suh", .{ prefix, li, proj, e }));
@@ -345,8 +423,9 @@ fn loadExl3Group(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.Shard
     const raw_tmp = try gpa.alloc(u8, max_trellis);
     defer gpa.free(raw_tmp);
 
+    const fast = group_fast orelse .none;
+    const strip_pair = fast != .none;
     var off: usize = 0;
-    var all_fast10 = true;
     for (ep.lo..ep.hi, 0..) |e, idx| {
         const t_loc = try ck.get(try std.fmt.bufPrint(&kbuf, "{s}layers.{d}.feed_forward.{s}.{d}.trellis", .{ prefix, li, proj, e }));
         const cb: exl3.format.Codebook = if (ck.getOptional(try std.fmt.bufPrint(&kbuf, "{s}layers.{d}.feed_forward.{s}.{d}.mul1", .{ prefix, li, proj, e })) != null)
@@ -356,19 +435,19 @@ fn loadExl3Group(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.Shard
         else
             .inst3;
         const halves: u16 = @intCast(t_loc.shape[2] / 8);
-        const strip_pair = halves == 10 and cb == .mul1 and (nt & 1) == 0 and (k % 256) == 0;
-        if (!strip_pair) all_fast10 = false;
+        const tile_b: usize = @as(usize, halves) * 16;
+        const pair_b: usize = tile_b * 2;
 
         off = align64(off);
         const t_off = off;
         if (strip_pair) {
             try ck.read(t_loc, raw_tmp[0..t_loc.len]);
             const dst = buf.contents()[off..][0..t_loc.len];
-            // Repack [kt, nt, 160B] -> K-contiguous [nt/2, kt, 320B] for linear Metal streaming.
+            // Repack [kt, nt, tile_b] -> K-contiguous [nt/2, kt, pair_b] for linear Metal streaming.
             for (0..kt) |ki| {
-                const src_k = raw_tmp[ki * nt * 160 ..];
+                const src_k = raw_tmp[ki * nt * tile_b ..];
                 for (0..nt / 2) |np| {
-                    @memcpy(dst[(np * kt + ki) * 320 ..][0..320], src_k[np * 320 ..][0..320]);
+                    @memcpy(dst[(np * kt + ki) * pair_b ..][0..pair_b], src_k[np * pair_b ..][0..pair_b]);
                 }
             }
         } else {
@@ -398,11 +477,11 @@ fn loadExl3Group(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.Shard
             .codebook = cb,
         });
         if (strip_pair) {
-            descs[idx].tile_k_stride = 320;
-            descs[idx].tile_n_stride = @as(u64, kt) * 320;
+            descs[idx].tile_k_stride = pair_b;
+            descs[idx].tile_n_stride = @as(u64, kt) * pair_b;
         }
     }
-    return .{ .buf = buf, .desc = desc_buf, .fast10 = all_fast10 };
+    return .{ .buf = buf, .desc = desc_buf, .fast = group_fast orelse .none };
 }
 
 fn loadMxfp4Moe(device: mtl.Device, ck: *const sr.ShardReader, c: *const cfg.Config, prefix: []const u8, li: usize, ep: cfg.Part) !Mxfp4Moe {

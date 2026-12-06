@@ -4,6 +4,21 @@ const mtl = @import("metal");
 const sources = @import("kernel_sources");
 const exl3 = @import("../../core/exl3_projection.zig");
 const pr = @import("../../core/pair.zig");
+const q8 = @import("q8.zig");
+const wt = @import("weights.zig");
+
+pub const Exl3FastSet = struct {
+    m8: ?mtl.Pipeline = null,
+    m16: ?mtl.Pipeline = null,
+    prefill: ?mtl.Pipeline = null,
+
+    pub fn deinit(s: *Exl3FastSet) void {
+        if (s.m8) |p| p.deinit();
+        if (s.m16) |p| p.deinit();
+        if (s.prefill) |p| p.deinit();
+    }
+};
+const fast_names = [_][]const u8{ "mul1_10", "mcg_8", "mul1_8", "mul1_7", "mcg_6", "mul1_6" };
 
 pub const EmbedArgs = extern struct { rows: u32, hidden: u32, embed_f32: u32, eps: f32 };
 pub const QkArgs = extern struct {
@@ -107,9 +122,11 @@ pub const Kernels = struct {
     exl3_group: mtl.Pipeline,
     exl3_up_relu2_down_rot: mtl.Pipeline,
     exl3_mul1_grouped: mtl.Pipeline,
-    exl3_fast10_m8: ?mtl.Pipeline,
-    exl3_fast10_m16: ?mtl.Pipeline,
-    exl3_fast10_prefill: ?mtl.Pipeline,
+    exl3_fast: [fast_names.len]Exl3FastSet,
+    q8_linear_2c: mtl.Pipeline,
+    q8_linear_hi: mtl.Pipeline,
+    q8_gemm: mtl.Pipeline,
+    q8_gemm_m4: ?mtl.Pipeline,
     kv_compact: mtl.Pipeline,
     exl3_pipes: exl3.Pipelines,
 
@@ -122,6 +139,8 @@ pub const Kernels = struct {
         defer moe_lib.deinit();
         const prefill_lib = mtl.Library.fromSource(device, sources.ergo_attn_prefill, mtl.CompileOptions.mlx()) catch null;
         defer if (prefill_lib) |lib| lib.deinit();
+        const fast_lib = try mtl.Library.fromSource(device, sources.ergo_fast_quant, mtl.CompileOptions.mlx());
+        defer fast_lib.deinit();
 
         const embed_norm = try mtl.Pipeline.init(device, core_lib, "ergo_embed_norm", false);
         errdefer embed_norm.deinit();
@@ -174,12 +193,23 @@ pub const Kernels = struct {
         errdefer exl3_up_relu2_down_rot.deinit();
         const exl3_mul1_grouped = try mtl.Pipeline.init(device, moe_lib, "ergo_exl3_mul1_grouped", false);
         errdefer exl3_mul1_grouped.deinit();
-        const exl3_fast10_m8 = if (prefill_lib) |lib| mtl.Pipeline.init(device, lib, "ergo_exl3_fast10_m8", false) catch null else null;
-        errdefer if (exl3_fast10_m8) |p| p.deinit();
-        const exl3_fast10_m16 = if (prefill_lib) |lib| mtl.Pipeline.init(device, lib, "ergo_exl3_fast10_m16", false) catch null else null;
-        errdefer if (exl3_fast10_m16) |p| p.deinit();
-        const exl3_fast10_prefill = if (prefill_lib) |lib| mtl.Pipeline.init(device, lib, "ergo_exl3_fast10_prefill", false) catch null else null;
-        errdefer if (exl3_fast10_prefill) |p| p.deinit();
+        const q8_linear_2c = try mtl.Pipeline.init(device, fast_lib, "ergo_q8_linear_2c", false);
+        errdefer q8_linear_2c.deinit();
+        const q8_linear_hi = try mtl.Pipeline.init(device, fast_lib, "ergo_q8_linear_hi", false);
+        errdefer q8_linear_hi.deinit();
+        const q8_gemm = try mtl.Pipeline.init(device, fast_lib, "ergo_q8_gemm", false);
+        errdefer q8_gemm.deinit();
+        const q8_gemm_m4 = mtl.Pipeline.init(device, fast_lib, "ergo_q8_gemm_m4", false) catch null;
+        errdefer if (q8_gemm_m4) |p| p.deinit();
+        var exl3_fast: [fast_names.len]Exl3FastSet = @splat(.{});
+        errdefer for (&exl3_fast) |*s| s.deinit();
+        inline for (fast_names, 0..) |nm, i| {
+            exl3_fast[i] = .{
+                .m8 = mtl.Pipeline.init(device, fast_lib, "ergo_exl3_" ++ nm ++ "_m8", false) catch null,
+                .m16 = mtl.Pipeline.init(device, fast_lib, "ergo_exl3_" ++ nm ++ "_m16", false) catch null,
+                .prefill = mtl.Pipeline.init(device, fast_lib, "ergo_exl3_" ++ nm ++ "_prefill", false) catch null,
+            };
+        }
         const kv_compact = try mtl.Pipeline.init(device, moe_lib, "ergo_kv_compact", false);
         errdefer kv_compact.deinit();
 
@@ -212,9 +242,11 @@ pub const Kernels = struct {
             .exl3_group = exl3_group,
             .exl3_up_relu2_down_rot = exl3_up_relu2_down_rot,
             .exl3_mul1_grouped = exl3_mul1_grouped,
-            .exl3_fast10_m8 = exl3_fast10_m8,
-            .exl3_fast10_m16 = exl3_fast10_m16,
-            .exl3_fast10_prefill = exl3_fast10_prefill,
+            .exl3_fast = exl3_fast,
+            .q8_linear_2c = q8_linear_2c,
+            .q8_linear_hi = q8_linear_hi,
+            .q8_gemm = q8_gemm,
+            .q8_gemm_m4 = q8_gemm_m4,
             .kv_compact = kv_compact,
             .exl3_pipes = exl3_pipes,
         };
@@ -246,20 +278,120 @@ pub const Kernels = struct {
         k.exl3_group.deinit();
         k.exl3_up_relu2_down_rot.deinit();
         k.exl3_mul1_grouped.deinit();
-        if (k.exl3_fast10_m8) |p| p.deinit();
-        if (k.exl3_fast10_m16) |p| p.deinit();
-        if (k.exl3_fast10_prefill) |p| p.deinit();
+        for (&k.exl3_fast) |*s| s.deinit();
+        k.q8_linear_2c.deinit();
+        k.q8_linear_hi.deinit();
+        k.q8_gemm.deinit();
+        if (k.q8_gemm_m4) |p| p.deinit();
         k.kv_compact.deinit();
         k.exl3_pipes.deinit();
     }
 
-    pub fn selectExl3Pipe(k: *const Kernels, fast10: bool, rows: u32) struct { pipe: mtl.Pipeline, tg: usize, prefill_tiled: bool } {
-        if (fast10) {
-            if (rows <= 8) if (k.exl3_fast10_m8) |p| return .{ .pipe = p, .tg = 256, .prefill_tiled = false };
-            if (rows <= 16) if (k.exl3_fast10_m16) |p| return .{ .pipe = p, .tg = 256, .prefill_tiled = false };
-            if (k.exl3_fast10_prefill) |p| return .{ .pipe = p, .tg = 128, .prefill_tiled = true };
+    pub fn selectExl3Pipe(k: *const Kernels, kind: wt.Exl3FastKind, rows: u32) struct { pipe: mtl.Pipeline, tg: usize, prefill_tiled: bool } {
+        if (kind != .none) {
+            const set = k.exl3_fast[@backingInt(kind) - 1];
+            if (rows <= 8) if (set.m8) |p| return .{ .pipe = p, .tg = 256, .prefill_tiled = false };
+            if (rows <= 16) if (set.m16) |p| return .{ .pipe = p, .tg = 256, .prefill_tiled = false };
+            if (set.prefill) |p| return .{ .pipe = p, .tg = 128, .prefill_tiled = true };
         }
         return .{ .pipe = k.exl3_mul1_grouped, .tg = 128, .prefill_tiled = false };
+    }
+
+    pub fn denseLinear(
+        k: *const Kernels,
+        e: mtl.ComputeEncoder,
+        x: mtl.Buffer,
+        x_off: usize,
+        w: q8.DenseWeight,
+        y: mtl.Buffer,
+        y_off: usize,
+        rows: u32,
+        in_k: u32,
+        out_n: u32,
+        out_f32: bool,
+    ) void {
+        k.denseLinearMode(e, x, x_off, w, y, y_off, rows, in_k, out_n, out_f32, false);
+    }
+
+    pub fn denseLinearMode(
+        k: *const Kernels,
+        e: mtl.ComputeEncoder,
+        x: mtl.Buffer,
+        x_off: usize,
+        w: q8.DenseWeight,
+        y: mtl.Buffer,
+        y_off: usize,
+        rows: u32,
+        in_k: u32,
+        out_n: u32,
+        out_f32: bool,
+        force_gemm: bool,
+    ) void {
+        switch (w) {
+            .bf16 => |buf| k.bf16LinearMode(e, x, x_off, buf, 0, y, y_off, rows, in_k, out_n, out_f32, force_gemm),
+            .q8 => |m| k.q8LinearMode(e, x, x_off, m, y, y_off, rows, in_k, out_n, out_f32, force_gemm),
+        }
+    }
+
+    pub fn q8LinearMode(
+        k: *const Kernels,
+        e: mtl.ComputeEncoder,
+        x: mtl.Buffer,
+        x_off: usize,
+        m: q8.Q8Matrix,
+        y: mtl.Buffer,
+        y_off: usize,
+        rows: u32,
+        in_k: u32,
+        out_n: u32,
+        out_f32: bool,
+        force_gemm: bool,
+    ) void {
+        const args: LinearArgs = .{ .rows = rows, .k = in_k, .n = out_n, .out_f32 = @intFromBool(out_f32) };
+        if (force_gemm or rows > 12) {
+            if (k.q8_gemm_m4) |p| {
+                const max_i32: u64 = std.math.maxInt(i32);
+                if (@as(u64, rows) * @as(u64, in_k) <= max_i32) {
+                    e.setPipeline(p);
+                    e.setBuffer(x, x_off, 0);
+                    e.setBuffer(m.buf, 0, 1);
+                    e.setBuffer(m.buf, m.scales_off, 2);
+                    e.setBuffer(m.buf, m.biases_off, 3);
+                    e.setBuffer(y, y_off, 4);
+                    e.setValue(args, 5);
+                    e.dispatchGroups(.{ .width = (out_n + 127) / 128, .height = (rows + 63) / 64 }, .{ .width = 256 });
+                    return;
+                }
+            }
+            e.setPipeline(k.q8_gemm);
+            e.setBuffer(x, x_off, 0);
+            e.setBuffer(m.buf, 0, 1);
+            e.setBuffer(m.buf, m.scales_off, 2);
+            e.setBuffer(m.buf, m.biases_off, 3);
+            e.setBuffer(y, y_off, 4);
+            e.setValue(args, 5);
+            e.dispatchGroups(.{ .width = (out_n + 31) / 32, .height = (rows + 31) / 32 }, .{ .width = 128 });
+            return;
+        }
+        if (rows >= 9) {
+            e.setPipeline(k.q8_linear_hi);
+            e.setBuffer(x, x_off, 0);
+            e.setBuffer(m.buf, 0, 1);
+            e.setBuffer(m.buf, m.scales_off, 2);
+            e.setBuffer(m.buf, m.biases_off, 3);
+            e.setBuffer(y, y_off, 4);
+            e.setValue(args, 5);
+            e.dispatchGroups(.{ .width = (out_n + 7) / 8, .height = 1 }, .{ .width = 256 });
+            return;
+        }
+        e.setPipeline(k.q8_linear_2c);
+        e.setBuffer(x, x_off, 0);
+        e.setBuffer(m.buf, 0, 1);
+        e.setBuffer(m.buf, m.scales_off, 2);
+        e.setBuffer(m.buf, m.biases_off, 3);
+        e.setBuffer(y, y_off, 4);
+        e.setValue(args, 5);
+        e.dispatchGroups(.{ .width = (out_n + 7) / 8, .height = 1 }, .{ .width = 128 });
     }
 
     pub fn packI16(k: *const Kernels, e: mtl.ComputeEncoder, src: mtl.Buffer, src_off: usize, dst: mtl.Buffer, dst_off: usize, rows: u32, hidden: u32) void {

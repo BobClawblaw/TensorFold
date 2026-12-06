@@ -15,9 +15,11 @@ pub const dspark_weights = @import("dspark_weights.zig");
 pub const residency = @import("residency.zig");
 pub const snap = @import("snap.zig");
 pub const draw = @import("draw.zig");
+pub const q8 = @import("q8.zig");
 
 test {
     _ = config;
     _ = ref;
     _ = draw;
+    _ = q8;
 }

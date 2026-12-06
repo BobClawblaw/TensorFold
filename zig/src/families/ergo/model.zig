@@ -263,14 +263,14 @@ pub const Model = struct {
                 const p = m.pair.?;
                 const logit_bytes: usize = @as(usize, logit_rows) * vlen * 4;
                 const dst = p.part();
-                m.K.bf16Linear(enc, m.scratch.normed_bf16, in_off, m.vocab.lm_head, 0, dst.buf, dst.off, logit_rows, m.c.hidden_size, vlen, true);
+                m.K.denseLinear(enc, m.scratch.normed_bf16, in_off, m.vocab.lm_head, dst.buf, dst.off, logit_rows, m.c.hidden_size, vlen, true);
                 enc.end();
                 const ex = try p.finishExchange(cb, logit_bytes);
                 m.last_local_logits_off = ex.send_off;
                 m.last_peer_logits_off = ex.recv_off;
                 gathered_pair = true;
             } else {
-                m.K.bf16Linear(enc, m.scratch.normed_bf16, in_off, m.vocab.lm_head, 0, m.scratch.logits_f32, 0, logit_rows, m.c.hidden_size, vlen, true);
+                m.K.denseLinear(enc, m.scratch.normed_bf16, in_off, m.vocab.lm_head, m.scratch.logits_f32, 0, logit_rows, m.c.hidden_size, vlen, true);
                 enc.barrier();
                 if (!gather_logits) {
                     if (m.pair) |p| {
