@@ -87,8 +87,8 @@ pub const Kernels = struct {
     exl3_group: mtl.Pipeline,
     exl3_up_relu2_down_rot: mtl.Pipeline,
     exl3_mul1_grouped: mtl.Pipeline,
-    exl3_fast10_m4: ?mtl.Pipeline,
     exl3_fast10_m8: ?mtl.Pipeline,
+    exl3_fast10_m16: ?mtl.Pipeline,
     exl3_fast10_prefill: ?mtl.Pipeline,
     exl3_pipes: exl3.Pipelines,
 
@@ -145,10 +145,10 @@ pub const Kernels = struct {
         errdefer exl3_up_relu2_down_rot.deinit();
         const exl3_mul1_grouped = try mtl.Pipeline.init(device, moe_lib, "ergo_exl3_mul1_grouped", false);
         errdefer exl3_mul1_grouped.deinit();
-        const exl3_fast10_m4 = mtl.Pipeline.init(device, moe_lib, "ergo_exl3_fast10_m4", false) catch null;
-        errdefer if (exl3_fast10_m4) |p| p.deinit();
         const exl3_fast10_m8 = mtl.Pipeline.init(device, moe_lib, "ergo_exl3_fast10_m8", false) catch null;
         errdefer if (exl3_fast10_m8) |p| p.deinit();
+        const exl3_fast10_m16 = mtl.Pipeline.init(device, moe_lib, "ergo_exl3_fast10_m16", false) catch null;
+        errdefer if (exl3_fast10_m16) |p| p.deinit();
         const exl3_fast10_prefill = mtl.Pipeline.init(device, moe_lib, "ergo_exl3_fast10_prefill", false) catch null;
         errdefer if (exl3_fast10_prefill) |p| p.deinit();
 
@@ -177,8 +177,8 @@ pub const Kernels = struct {
             .exl3_group = exl3_group,
             .exl3_up_relu2_down_rot = exl3_up_relu2_down_rot,
             .exl3_mul1_grouped = exl3_mul1_grouped,
-            .exl3_fast10_m4 = exl3_fast10_m4,
             .exl3_fast10_m8 = exl3_fast10_m8,
+            .exl3_fast10_m16 = exl3_fast10_m16,
             .exl3_fast10_prefill = exl3_fast10_prefill,
             .exl3_pipes = exl3_pipes,
         };
@@ -206,16 +206,16 @@ pub const Kernels = struct {
         k.exl3_group.deinit();
         k.exl3_up_relu2_down_rot.deinit();
         k.exl3_mul1_grouped.deinit();
-        if (k.exl3_fast10_m4) |p| p.deinit();
         if (k.exl3_fast10_m8) |p| p.deinit();
+        if (k.exl3_fast10_m16) |p| p.deinit();
         if (k.exl3_fast10_prefill) |p| p.deinit();
         k.exl3_pipes.deinit();
     }
 
     pub fn selectExl3Pipe(k: *const Kernels, fast10: bool, rows: u32) struct { pipe: mtl.Pipeline, tg: usize } {
         if (fast10) {
-            if (rows <= 4) if (k.exl3_fast10_m4) |p| return .{ .pipe = p, .tg = 256 };
             if (rows <= 8) if (k.exl3_fast10_m8) |p| return .{ .pipe = p, .tg = 256 };
+            if (rows <= 16) if (k.exl3_fast10_m16) |p| return .{ .pipe = p, .tg = 256 };
             if (k.exl3_fast10_prefill) |p| return .{ .pipe = p, .tg = 256 };
         }
         return .{ .pipe = k.exl3_mul1_grouped, .tg = 128 };

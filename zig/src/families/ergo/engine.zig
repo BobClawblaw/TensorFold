@@ -20,6 +20,7 @@ pub const Draft = struct {
     slot: u32,
     prompt: bool,
     depth: u32,
+    absorb_rows: u32 = 0,
     follow: []const u32,
 };
 
@@ -27,6 +28,7 @@ pub const Slot = struct {
     used: bool = false,
     len: u32 = 0,
     open: u32 = 0,
+    kept_early: u32 = 0,
     win_row: u32 = 0,
     held: [max_depth]u32 = @splat(0),
     held_len: u32 = 0,
@@ -45,6 +47,9 @@ pub const Engine = struct {
     context: u32,
     load_seconds: f64 = 0,
     words: std.ArrayList(u32) = .empty,
+    follower_busy: std.atomic.Value(u32) = .init(0),
+    follower_last_ns: std.atomic.Value(i64) = .init(0),
+    follower_stop: std.atomic.Value(bool) = .init(false),
 
     pub fn load(
         gpa: std.mem.Allocator,
@@ -203,6 +208,7 @@ pub const Engine = struct {
             }
             s.win_row = @intCast(total);
             s.open = @intCast(w.tokens.len);
+            s.kept_early = 0;
             s.held_len = 0;
             const base = s.len;
             for (w.tokens, 0..) |t, j| {
@@ -217,9 +223,19 @@ pub const Engine = struct {
         try e.m.forward(toks[0..total], pos[0..total], seq[0..total], sl[0..total], true, true, gather_logits, false, e.tapHook(), if (gather_logits) null else out[0..total]);
     }
 
+    pub fn alreadyKept(e: *const Engine, slot: u32, kept: u32) bool {
+        if (slot >= e.slots.len) return false;
+        const s = &e.slots[slot];
+        return s.open == 0 and s.kept_early == kept and kept > 0;
+    }
+
     pub fn keep(e: *Engine, slot: u32, kept: u32, absorb: bool) !void {
         if (slot >= e.slots.len) return error.BadSlot;
         var s = &e.slots[slot];
+        if (s.open == 0 and s.kept_early == kept and kept > 0) {
+            s.kept_early = 0;
+            return;
+        }
         if (s.open == 0 or kept > s.open) return error.InvalidKeep;
         if (absorb) if (e.dspark) |d| {
             const tap_row_bytes: usize = dw.max_taps * @as(usize, e.m.c.hidden_size) * 2;
@@ -227,6 +243,7 @@ pub const Engine = struct {
         };
         s.len += kept;
         s.open = 0;
+        s.kept_early = 0;
     }
 
     pub fn draft(e: *Engine, reqs: []const Draft) !void {
@@ -234,6 +251,11 @@ pub const Engine = struct {
         for (reqs) |q| {
             if (q.slot >= e.slots.len or q.follow.len == 0) return error.DraftOutOfStep;
             var s = &e.slots[q.slot];
+            // Shared rounds draft before keep: absorb accepted taps now so DSpark sees fresh KV and pos.
+            if (s.open > 0 and q.absorb_rows > 0) {
+                try e.keep(q.slot, q.absorb_rows, true);
+                s.kept_early = q.absorb_rows;
+            }
             const pending = q.follow[q.follow.len - 1];
             const depth = @min(q.depth, d.c.block_size - 1);
             try d.propose(&e.m, q.slot, pending, s.len, depth, s.held[0..depth]);
@@ -246,6 +268,7 @@ pub const Engine = struct {
         e.slots[slot].used = false;
         e.slots[slot].len = 0;
         e.slots[slot].open = 0;
+        e.slots[slot].kept_early = 0;
         e.slots[slot].held_len = 0;
         e.slots[slot].prompt.clearRetainingCapacity();
     }

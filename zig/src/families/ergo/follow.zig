@@ -63,7 +63,7 @@ pub fn draft(e: *Engine, reqs: []const eng.Draft) !void {
         e.words.clearRetainingCapacity();
         try put(e, &.{@intCast(reqs.len)});
         for (reqs) |q| {
-            try put(e, &.{ q.slot, @intFromBool(q.prompt), q.depth, @intCast(q.follow.len) });
+            try put(e, &.{ q.slot, @intFromBool(q.prompt), q.depth, q.absorb_rows, @intCast(q.follow.len) });
             try put(e, q.follow);
         }
         try send(e, .draft);
@@ -124,14 +124,20 @@ const Reader = struct {
 };
 
 /// Rank 1 loop: execute rank 0's commands in lockstep until rank 0 disconnects or stops.
-pub fn follow(e: *Engine) !void {
+pub fn follow(e: *Engine, io: std.Io) !void {
     const p = e.pair orelse return;
     var words: std.ArrayList(u32) = .empty;
     defer words.deinit(e.gpa);
     var wins: [R]eng.Win = undefined;
     var reqs: [R]eng.Draft = undefined;
     var out: [R]u32 = undefined;
+    e.follower_last_ns.store(@intCast(std.Io.Clock.awake.now(io).toNanoseconds()), .release);
     while (try p.next(e.gpa, &words)) |k| {
+        while (e.follower_busy.cmpxchgWeak(0, 1, .acq_rel, .acquire) != null) std.atomic.spinLoopHint();
+        defer {
+            e.follower_last_ns.store(@intCast(std.Io.Clock.awake.now(io).toNanoseconds()), .release);
+            e.follower_busy.store(0, .release);
+        }
         var r: Reader = .{ .w = words.items };
         const kind = std.enums.fromInt(Kind, k) orelse return error.CommandOutOfStep;
         const res: anyerror!void = switch (kind) {
@@ -161,7 +167,8 @@ pub fn follow(e: *Engine) !void {
                     const slot = try r.one();
                     const prompt = try r.one() != 0;
                     const depth = try r.one();
-                    q.* = .{ .slot = slot, .prompt = prompt, .depth = depth, .follow = try r.many(try r.one()) };
+                    const absorb_rows = try r.one();
+                    q.* = .{ .slot = slot, .prompt = prompt, .depth = depth, .absorb_rows = absorb_rows, .follow = try r.many(try r.one()) };
                 }
                 break :blk e.draft(reqs[0..n]);
             },

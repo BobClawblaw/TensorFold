@@ -339,7 +339,13 @@ pub const Backend = struct {
         const b = self(ptr);
         for (windows, paths) |w, path| {
             for (path, 0..) |r, k| if (r != k) return error.TreeWindowsUnsupported;
-            try fl.keep(b.e, try b.slotOf(w.stream), @intCast(path.len), w.stream.drafts);
+            const slot = try b.slotOf(w.stream);
+            const kept: u32 = @intCast(path.len);
+            if (b.e.alreadyKept(slot, kept)) {
+                try b.e.keep(slot, kept, false);
+                continue;
+            }
+            try fl.keep(b.e, slot, kept, w.stream.drafts);
         }
     }
 
@@ -361,6 +367,7 @@ pub const Backend = struct {
             try b.reqs.append(b.gpa, .{
                 .slot = try b.slotOf(r.stream),
                 .prompt = r.rows == null,
+                .absorb_rows = if (r.rows) |path| @intCast(path.len) else 0,
                 .follow = follow,
                 .depth = @min(r.depth, b.e.draftDepth()),
             });

@@ -20,8 +20,10 @@ pub const Host = struct {
     host: api.LaneHost,
     cache: ?api.prompt_cache.Store = null,
     warm: mtl.keepalive.Target = undefined,
+    io: std.Io = undefined,
     limit: u64 = 0,
     follower: ?std.Thread = null,
+    follower_warm: ?std.Thread = null,
 
     pub fn engine(h: *Host) api.Engine {
         return h.host.engine();
@@ -69,8 +71,10 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const h = try gpa.create(Host);
     errdefer gpa.destroy(h);
     h.gpa = gpa;
+    h.io = io;
     h.e = e;
     h.follower = null;
+    h.follower_warm = null;
     h.limit = limit;
     h.back = try ergo.backend.Backend.init(gpa, e);
     errdefer h.back.deinit();
@@ -78,11 +82,16 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     h.warm = ergo.residency.target(e);
     if (e.pair != null and e.rank() == 1) {
         h.follower = try std.Thread.spawn(.{ .stack_size = 16 << 20 }, followThread, .{h});
+        h.follower_warm = try std.Thread.spawn(.{}, followWarmThread, .{h});
     }
-    errdefer if (h.follower) |th| {
-        if (e.pair) |p| p.stopFollowing();
-        th.join();
-    };
+    errdefer {
+        e.follower_stop.store(true, .release);
+        if (h.follower_warm) |th| th.join();
+        if (h.follower) |th| {
+            if (e.pair) |p| p.stopFollowing();
+            th.join();
+        }
+    }
     if (e.rank() == 0 and e.hasDrafter()) try h.back.time(io);
     h.cfg = try lanes.Config.init(gpa, h.back.facts(), ergo.gpu.max_rows, ergo.gpu.max_rows - 1);
     errdefer h.cfg.deinit(gpa);
@@ -115,7 +124,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         h.host.info_.prompt_cache = true;
     }
     errdefer if (h.cache) |*store| store.deinit();
-    h.host.keepalive_target = .{ .ctx = &h.warm, .tick = mtl.keepalive.Target.tick };
+    if (e.rank() == 0) h.host.keepalive_target = .{ .ctx = &h.warm, .tick = mtl.keepalive.Target.tick };
     try h.host.start();
     errdefer h.host.stop();
     std.log.info("Ergo ({s}{s}) loaded in {d:.1} s, {d:.1} GB on this Mac, rank {d}/{d}, context {d}, {d} streams", .{
@@ -143,16 +152,33 @@ fn followThread(h: *Host) void {
     defer pool.pop();
     const p = h.e.pair orelse return;
     defer p.follower_done.store(true, .release);
-    ergo.follow.follow(h.e) catch |err| {
+    ergo.follow.follow(h.e, h.io) catch |err| {
         p.quarantine(err);
         std.log.err("ergo rank 1: following rank 0 ended: {s}", .{@errorName(err)});
     };
+}
+
+/// Keep Rank 1's residency set wired in sync with Rank 0 RDMA activity without racing with forward().
+fn followWarmThread(h: *Host) void {
+    const e = h.e;
+    const keep_ns: i64 = 900 * std.time.ns_per_s;
+    while (!e.follower_stop.load(.acquire)) {
+        std.Io.sleep(h.io, .fromMilliseconds(400), .awake) catch {};
+        if (e.follower_stop.load(.acquire)) break;
+        if (e.follower_busy.cmpxchgStrong(0, 2, .acq_rel, .acquire) != null) continue;
+        defer e.follower_busy.store(0, .release);
+        const last = e.follower_last_ns.load(.acquire);
+        const now: i64 = @intCast(std.Io.Clock.awake.now(h.io).toNanoseconds());
+        if (last == 0 or now - last <= keep_ns) mtl.keepalive.Target.tick(&h.warm);
+    }
 }
 
 pub fn close(ctx: *anyopaque) void {
     const h: *Host = @ptrCast(@alignCast(ctx));
     h.host.stop();
     if (h.cache) |*store| store.deinit();
+    h.e.follower_stop.store(true, .release);
+    if (h.follower_warm) |th| th.join();
     if (h.follower) |th| {
         if (h.e.pair) |p| p.stopFollowing();
         th.join();

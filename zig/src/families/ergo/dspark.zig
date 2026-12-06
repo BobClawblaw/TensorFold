@@ -329,7 +329,7 @@ pub const Drafter = struct {
 
         // 2. Five Qwen3 sliding-window layers (TP=2 host-spin RDMA)
         for (d.w.layers, 0..) |*l, li| {
-            m.K.bf16Linear(enc, d.x_bf16, 0, l.q_proj, 0, d.q_bf16, 0, blk, H, qw, false);
+            m.K.bf16LinearMode(enc, d.x_bf16, 0, l.q_proj, 0, d.q_bf16, 0, blk, H, qw, false, true);
             m.K.bf16Linear(enc, d.x_bf16, 0, l.k_proj, 0, d.k_bf16, 0, blk, H, kvw, false);
             m.K.bf16Linear(enc, d.x_bf16, 0, l.v_proj, 0, d.v_bf16, 0, blk, H, kvw, false);
             enc.barrier();
@@ -358,13 +358,13 @@ pub const Drafter = struct {
 
             const o_buf = if (m.pair) |p| p.part().buf else d.delta_f32;
             const o_off = if (m.pair) |p| p.part().off else 0;
-            m.K.bf16Linear(enc, d.attn_bf16, 0, l.o_proj, 0, o_buf, o_off, blk, qw, H, true);
+            m.K.bf16LinearMode(enc, d.attn_bf16, 0, l.o_proj, 0, o_buf, o_off, blk, qw, H, true, true);
             enc.barrier();
             d.encodeAddNorm(m.queue, &cb, &enc, m.pair, l.norms_buf, l.post_norm_off, blk, H);
             enc.barrier();
 
-            m.K.bf16Linear(enc, d.x_bf16, 0, l.gate_proj, 0, d.gate_bf16, 0, blk, H, mp, false);
-            m.K.bf16Linear(enc, d.x_bf16, 0, l.up_proj, 0, d.up_bf16, 0, blk, H, mp, false);
+            m.K.bf16LinearMode(enc, d.x_bf16, 0, l.gate_proj, 0, d.gate_bf16, 0, blk, H, mp, false, true);
+            m.K.bf16LinearMode(enc, d.x_bf16, 0, l.up_proj, 0, d.up_bf16, 0, blk, H, mp, false, true);
             enc.barrier();
             const act_cnt: u32 = blk * mp;
             enc.setPipeline(d.swiglu);
