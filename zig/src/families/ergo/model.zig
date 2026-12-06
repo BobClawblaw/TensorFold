@@ -124,13 +124,63 @@ pub const Model = struct {
         }
     }
 
-    /// Execute one forward step over `rows` tokens; writes greedy picks or gathers full FP32 logits if `gather_logits`.
+    /// Compact non-contiguous accepted tree KV rows `base + path[k] -> base + k` across local and global layers.
+    pub fn compactKv(m: *Model, slot: u32, base: u32, path: []const u32) void {
+        if (path.len <= 1) return;
+        var contiguous = true;
+        for (path, 0..) |r, k| if (r != k) {
+            contiguous = false;
+            break;
+        };
+        if (contiguous) return;
+        var pbuf: [16]u32 = @splat(0);
+        const kept: u32 = @intCast(@min(path.len, pbuf.len));
+        @memcpy(pbuf[0..kept], path[0..kept]);
+        const row_b4: u32 = (m.kv.kv_heads * m.kv.head_dim) / 4;
+        const pool = mtl.objc.Pool.push();
+        defer pool.pop();
+        const cb = m.queue.commandBuffer();
+        const enc = cb.compute(.concurrent);
+        enc.setPipeline(m.K.kv_compact);
+        enc.setBuffer(m.kv.local_k, 0, 0);
+        enc.setBuffer(m.kv.local_v, 0, 1);
+        enc.setValue(kn.KvCompactArgs{
+            .slot = slot,
+            .base = base,
+            .kept = kept,
+            .ring_size = m.kv.ring_size,
+            .kv_slot_stride = m.kv.ring_size,
+            .row_b4 = row_b4,
+            .layer_stride_b4 = @intCast(m.kv.local_layer_stride / 8),
+            .path = pbuf,
+        }, 2);
+        enc.dispatchGroups(.{ .width = m.c.localLayerCount() }, .{ .width = 256 });
+        enc.setBuffer(m.kv.global_k, 0, 0);
+        enc.setBuffer(m.kv.global_v, 0, 1);
+        enc.setValue(kn.KvCompactArgs{
+            .slot = slot,
+            .base = base,
+            .kept = kept,
+            .ring_size = 0,
+            .kv_slot_stride = m.kv.context,
+            .row_b4 = row_b4,
+            .layer_stride_b4 = @intCast(m.kv.global_layer_stride / 8),
+            .path = pbuf,
+        }, 2);
+        enc.dispatchGroups(.{ .width = m.c.globalLayerCount() }, .{ .width = 256 });
+        enc.end();
+        cb.commitBare();
+    }
+
+    /// Execute one forward step over `rows` tokens; optional `kv_positions`/`tree_info` enable tree verify windows.
     pub fn forward(
         m: *Model,
         tokens: []const u32,
         positions: []const u32,
+        kv_positions: ?[]const u32,
         seq_lens: []const u32,
         slots: []const u32,
+        tree_info: ?[]const [4]u32,
         want_logits: bool,
         all_row_logits: bool,
         gather_logits: bool,
@@ -141,9 +191,14 @@ pub const Model = struct {
         const rows: u32 = @intCast(tokens.len);
         if (rows == 0 or rows > m.scratch.max_r) return error.InvalidRowCount;
         @memcpy(m.scratch.tokens.slice(u32, rows), tokens);
-        @memcpy(m.scratch.positions.slice(u32, rows), positions);
+        @memcpy(m.scratch.positions.slice(u32, rows), kv_positions orelse positions);
         @memcpy(m.scratch.seq_lens.slice(u32, rows), seq_lens);
         @memcpy(m.scratch.slots.slice(u32, rows), slots);
+        if (tree_info) |ti| {
+            @memcpy(m.scratch.tree_info.slice([4]u32, rows), ti);
+        } else {
+            @memset(m.scratch.tree_info.slice([4]u32, rows), .{ 0, 0, 0, 0 });
+        }
         ref.ropeTable(m.scratch.cos_sin.slice([2]f32, @as(usize, rows) * (m.c.head_dim / 2)), positions, m.c.head_dim, m.c.rope_theta);
 
         // Prefill chunks always use the tiled prefill kernels (even cached tails < 16) for 0-ULP cold/cached parity.

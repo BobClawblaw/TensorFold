@@ -25,7 +25,7 @@ pub const KvCache = struct {
 
     pub fn init(device: mtl.Device, c: *const cfg.Config, world: u32, rank: u32, slots: u32, context: u32) !KvCache {
         const kvh = c.kvHeads(world, rank).len();
-        const ring: u32 = c.local_attention_window;
+        const ring: u32 = c.local_attention_window + prompt_rows;
         const local_layers = c.localLayerCount();
         const global_layers = c.globalLayerCount();
         const elem_bytes: usize = 2; // BF16
@@ -75,6 +75,7 @@ pub const Scratch = struct {
     positions: mtl.Buffer,
     seq_lens: mtl.Buffer,
     slots: mtl.Buffer,
+    tree_info: mtl.Buffer,
     cos_sin: mtl.Buffer,
     res_f32: mtl.Buffer,
     normed_bf16: mtl.Buffer,
@@ -117,6 +118,8 @@ pub const Scratch = struct {
         errdefer seq_lens.deinit();
         const slots = try device.buffer(@as(usize, max_r) * 4, opts);
         errdefer slots.deinit();
+        const tree_info = try device.buffer(@as(usize, max_r) * 16, opts);
+        errdefer tree_info.deinit();
         const cos_sin = try device.buffer(@as(usize, max_r) * (hd / 2) * 8, opts);
         errdefer cos_sin.deinit();
         const res_f32 = try device.buffer(@as(usize, max_r) * H * 4, opts);
@@ -149,7 +152,7 @@ pub const Scratch = struct {
         errdefer moe_out_f32.deinit();
         const exl3_scratch = try device.buffer(@max(exl3_up, exl3_dn), opts);
         errdefer exl3_scratch.deinit();
-        const moe_group = try device.buffer(@max(@as(usize, 16384), ((776 + pairs) * 4 + 63) & ~@as(usize, 63)), opts);
+        const moe_group = try device.buffer(@max(@as(usize, 16384), ((1808 + pairs) * 4 + 63) & ~@as(usize, 63)), opts);
         errdefer moe_group.deinit();
         const logits_f32 = try device.buffer(@as(usize, @max(max_rows, 16)) * vocab_part * 4, opts);
         errdefer logits_f32.deinit();
@@ -164,6 +167,7 @@ pub const Scratch = struct {
             .positions = positions,
             .seq_lens = seq_lens,
             .slots = slots,
+            .tree_info = tree_info,
             .cos_sin = cos_sin,
             .res_f32 = res_f32,
             .normed_bf16 = normed_bf16,
@@ -192,6 +196,7 @@ pub const Scratch = struct {
         s.positions.deinit();
         s.seq_lens.deinit();
         s.slots.deinit();
+        s.tree_info.deinit();
         s.cos_sin.deinit();
         s.res_f32.deinit();
         s.normed_bf16.deinit();

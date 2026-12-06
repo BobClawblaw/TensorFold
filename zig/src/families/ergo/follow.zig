@@ -41,8 +41,13 @@ pub fn window(e: *Engine, wins: []const eng.Win, out: []u32, gather_logits: bool
         e.words.clearRetainingCapacity();
         try put(e, &.{ @intCast(wins.len), @intFromBool(gather_logits) });
         for (wins) |w| {
-            try put(e, &.{ w.slot, @intCast(w.tokens.len) });
+            const has_tree: u32 = @intFromBool(w.tree_mask.len > 0);
+            try put(e, &.{ w.slot, @intCast(w.tokens.len), has_tree });
             try put(e, w.tokens);
+            if (has_tree != 0) {
+                try put(e, w.pos_off);
+                try put(e, w.tree_mask);
+            }
         }
         try send(e, .window);
     }
@@ -50,12 +55,20 @@ pub fn window(e: *Engine, wins: []const eng.Win, out: []u32, gather_logits: bool
 }
 
 pub fn keep(e: *Engine, i: u32, kept: u32, absorb: bool) !void {
+    var seq_p: [R]u32 = undefined;
+    const n: usize = @min(kept, R);
+    for (0..n) |k| seq_p[k] = @intCast(k);
+    try keepPath(e, i, seq_p[0..n], absorb);
+}
+
+pub fn keepPath(e: *Engine, i: u32, path: []const u32, absorb: bool) !void {
     if (e.pair != null) {
         e.words.clearRetainingCapacity();
-        try put(e, &.{ i, kept, @intFromBool(absorb) });
+        try put(e, &.{ i, @intCast(path.len), @intFromBool(absorb) });
+        try put(e, path);
         try send(e, .keep);
     }
-    try e.keep(i, kept, absorb);
+    try e.keepPath(i, path, absorb);
 }
 
 /// DSpark runs unsharded on Rank 0 only: never replicate `.draft` over TB5 RDMA to Rank 1.
@@ -147,11 +160,24 @@ pub fn follow(e: *Engine, io: std.Io) !void {
                 if (n == 0 or n > R) return error.CommandOutOfStep;
                 for (wins[0..n]) |*w| {
                     const slot = try r.one();
-                    w.* = .{ .slot = slot, .tokens = try r.many(try r.one()) };
+                    const len = try r.one();
+                    const has_tree = try r.one() != 0;
+                    const toks = try r.many(len);
+                    w.* = .{
+                        .slot = slot,
+                        .tokens = toks,
+                        .pos_off = if (has_tree) try r.many(len) else &.{},
+                        .tree_mask = if (has_tree) try r.many(len) else &.{},
+                    };
                 }
                 break :blk e.window(wins[0..n], &out, gather);
             },
-            .keep => e.keep(try r.one(), try r.one(), (try r.one()) != 0),
+            .keep => blk: {
+                const slot = try r.one();
+                const len = try r.one();
+                const absorb = (try r.one()) != 0;
+                break :blk e.keepPath(slot, try r.many(len), absorb);
+            },
             .draft => blk: {
                 const n = try r.one();
                 if (n == 0 or n > R) return error.CommandOutOfStep;
@@ -159,8 +185,8 @@ pub fn follow(e: *Engine, io: std.Io) !void {
                     const slot = try r.one();
                     const prompt = try r.one() != 0;
                     const depth = try r.one();
-                    const absorb_rows = try r.one();
-                    q.* = .{ .slot = slot, .prompt = prompt, .depth = depth, .absorb_rows = absorb_rows, .follow = try r.many(try r.one()) };
+                    const absorb_len = try r.one();
+                    q.* = .{ .slot = slot, .prompt = prompt, .depth = depth, .absorb_path = try r.many(absorb_len), .follow = try r.many(try r.one()) };
                 }
                 break :blk e.draft(reqs[0..n]);
             },

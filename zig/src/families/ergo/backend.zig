@@ -12,15 +12,35 @@ const R = gpu.max_rows;
 
 const RING = 1024;
 const CAL_MAX = 8;
+const EXACT_MAX: u32 = 12;
+const SHARED_MAX = R;
 const ergo_window_costs = [CAL_MAX]lanes.config.Cost{
-    .{ .width = 1, .ms = 60.0 },
-    .{ .width = 2, .ms = 68.0 },
-    .{ .width = 3, .ms = 76.0 },
-    .{ .width = 4, .ms = 84.0 },
-    .{ .width = 5, .ms = 94.0 },
-    .{ .width = 6, .ms = 104.0 },
-    .{ .width = 7, .ms = 114.0 },
-    .{ .width = 8, .ms = 124.0 },
+    .{ .width = 1, .ms = 90.0 },
+    .{ .width = 2, .ms = 96.0 },
+    .{ .width = 3, .ms = 100.0 },
+    .{ .width = 4, .ms = 104.0 },
+    .{ .width = 5, .ms = 108.0 },
+    .{ .width = 6, .ms = 112.0 },
+    .{ .width = 7, .ms = 116.0 },
+    .{ .width = 8, .ms = 120.0 },
+};
+const ergo_shared_costs = [SHARED_MAX]lanes.config.Cost{
+    .{ .width = 1, .ms = 90.0 },
+    .{ .width = 2, .ms = 96.0 },
+    .{ .width = 3, .ms = 100.0 },
+    .{ .width = 4, .ms = 104.0 },
+    .{ .width = 5, .ms = 108.0 },
+    .{ .width = 6, .ms = 112.0 },
+    .{ .width = 7, .ms = 116.0 },
+    .{ .width = 8, .ms = 120.0 },
+    .{ .width = 9, .ms = 126.0 },
+    .{ .width = 10, .ms = 132.0 },
+    .{ .width = 11, .ms = 138.0 },
+    .{ .width = 12, .ms = 144.0 },
+    .{ .width = 13, .ms = 150.0 },
+    .{ .width = 14, .ms = 156.0 },
+    .{ .width = 15, .ms = 162.0 },
+    .{ .width = 16, .ms = 168.0 },
 };
 const ergo_draft_prior = [_]f64{ 0.78, 0.68, 0.58, 0.50, 0.42, 0.35, 0.28 };
 
@@ -34,6 +54,7 @@ pub const Backend = struct {
     first_from_logits: []bool,
     drawer: dr.Drawer,
     costs: [CAL_MAX]lanes.config.Cost = ergo_window_costs,
+    shared_costs: [SHARED_MAX]lanes.config.Cost = ergo_shared_costs,
     head_ms: f64 = 1.5,
     timed: bool = false,
     next_snap: u32 = 1,
@@ -75,6 +96,7 @@ pub const Backend = struct {
                 .first = firstFn,
                 .first_masked = firstMaskedFn,
                 .held = heldFn,
+                .tree = heldTreeFn,
                 .probabilities = probabilitiesFn,
                 .queue = queue,
                 .read = read,
@@ -90,7 +112,7 @@ pub const Backend = struct {
     pub fn facts(b: *const Backend) lanes.Model {
         const has = b.e.hasDrafter();
         return .{
-            .exact_width = R,
+            .exact_width = EXACT_MAX,
             .first_copy_rows = 4,
             .mtp = has,
             .speculate = has,
@@ -100,13 +122,17 @@ pub const Backend = struct {
             .drafts = b.e.draftDepth(),
             .draft_probabilities = b.e.hasConfidence(),
             .draft_prior = if (has) &ergo_draft_prior else &.{},
-            .window_costs = if (has) &b.costs else &.{},
+            .window_costs = if (has) b.shared_costs[0..EXACT_MAX] else &.{},
+            .shared_costs = if (has) b.shared_costs[0..EXACT_MAX] else &.{},
+            .lane_costs = if (has) b.shared_costs[0..EXACT_MAX] else &.{},
             .mtp_step_ms = if (has) b.head_ms else 0,
+            .draft_step_ms = if (has) b.head_ms else 0,
             .streams_exact = true,
-            .hidden_rows = false,
-            .batch_rows = R,
+            .hidden_rows = true,
+            .allocate_shared_drafts = has,
+            .batch_rows = EXACT_MAX,
             .max_streams = @intCast(b.e.slots.len),
-            .draft_streams = false,
+            .draft_streams = has,
         };
     }
 
@@ -119,19 +145,40 @@ pub const Backend = struct {
         try fl.begin(e, 0, &prompt);
         const first_tok = (try fl.chunk(e, 0, 0, prompt.len, false, false)) orelse 1000;
         const vocab = @max(@as(u32, 1), e.m.c.vocab_size);
-        const seed_toks = [CAL_MAX]u32{ first_tok, 1423, 3817, 7919, 12451, 23107, 41203, 67891 };
-        var toks: [CAL_MAX]u32 = undefined;
+        const seed_toks = [SHARED_MAX]u32{ first_tok, 1423, 3817, 7919, 12451, 23107, 41203, 67891, 9123, 15431, 27803, 33419, 48907, 54121, 61993, 73127 };
+        var toks: [SHARED_MAX]u32 = undefined;
         for (&toks, seed_toks) |*dst, tok| dst.* = tok % vocab;
         var picks: [R]u32 = undefined;
-        // Warmup window before timing so weights and pipelines are hot.
-        try fl.window(e, &.{.{ .slot = 0, .tokens = toks[0..1] }}, &picks, false);
-        try fl.keep(e, 0, 1, true);
+        // Warmup 4 rounds before timing so weights, pipelines, and GPU clocks stabilize.
+        for (0..4) |_| {
+            try fl.window(e, &.{.{ .slot = 0, .tokens = toks[0..1] }}, &picks, false);
+            try fl.keep(e, 0, 1, true);
+        }
         for (0..CAL_MAX) |w| {
             const t0 = std.Io.Clock.awake.now(io);
             try fl.window(e, &.{.{ .slot = 0, .tokens = toks[0 .. w + 1] }}, &picks, false);
-            b.costs[w] = .{ .width = @intCast(w + 1), .ms = ms(io, t0) };
+            const dt = ms(io, t0);
+            b.costs[w] = .{ .width = @intCast(w + 1), .ms = dt };
+            b.shared_costs[w] = b.costs[w];
             try fl.keep(e, 0, 1, true);
-            std.log.info("ergo cal: width {d} = {d:.1} ms", .{ w + 1, b.costs[w].ms });
+            std.log.info("ergo cal: width {d} = {d:.1} ms", .{ w + 1, dt });
+        }
+        // Time multi-stream widths 10, 12, 14, 16 and interpolate odd widths for shared_costs.
+        var prev_w: usize = CAL_MAX;
+        var prev_ms: f64 = b.shared_costs[CAL_MAX - 1].ms;
+        for ([_]usize{ 10, 12, 14, 16 }) |w| {
+            const t0 = std.Io.Clock.awake.now(io);
+            try fl.window(e, &.{.{ .slot = 0, .tokens = toks[0..w] }}, &picks, false);
+            const dt = ms(io, t0);
+            try fl.keep(e, 0, 1, true);
+            const span: f64 = @floatFromInt(w - prev_w);
+            for (prev_w + 1..w + 1) |k| {
+                const frac = @as(f64, @floatFromInt(k - prev_w)) / span;
+                b.shared_costs[k - 1] = .{ .width = @intCast(k), .ms = prev_ms + frac * (dt - prev_ms) };
+            }
+            std.log.info("ergo cal: width {d} = {d:.1} ms", .{ w, dt });
+            prev_w = w;
+            prev_ms = dt;
         }
         const depth = e.draftDepth();
         if (depth > 1) {
@@ -273,10 +320,64 @@ pub const Backend = struct {
         @memcpy(out, h[0..out.len]);
     }
 
+    fn heldTreeFn(ptr: *anyopaque, s: *Stream, gpa: std.mem.Allocator) anyerror!?lanes.stream.Held {
+        const b = self(ptr);
+        const slot = try b.slotOf(s);
+        var sl = &b.e.slots[slot];
+        sl.tree_n = 0;
+        // Emit top-2 Markov siblings (depth 2..3) when p >= 5%; lanes prunes unprofitable nodes against window_costs.
+        if (sl.n_sib == 0 or sl.held_len < 2 or sl.sib_p[0] < 0.05) return null;
+        var extra: usize = 0;
+        var sib_len: [2]usize = .{ 0, 0 };
+        for (0..@min(sl.n_sib, 2)) |j| {
+            const p0: f64 = sl.sib_p[j];
+            if (p0 >= 0.05 and sl.held_len + extra + 2 <= EXACT_MAX - 1) {
+                var n: usize = 2;
+                if (sl.held_len >= 3 and p0 * sl.sib_c[j][0] * sl.sib_c[j][1] >= 0.04 and sl.held_len + extra + 3 <= EXACT_MAX - 1) n = 3;
+                sib_len[j] = n;
+                extra += n;
+            }
+        }
+        if (extra == 0) return null;
+        const n_main: usize = sl.held_len;
+        const total: usize = n_main + extra;
+        const tokens = try gpa.alloc(u32, total);
+        errdefer gpa.free(tokens);
+        const parents = try gpa.alloc(i32, total);
+        var run: f64 = 1.0;
+        for (0..n_main) |i| {
+            tokens[i] = sl.held[i];
+            parents[i] = @as(i32, @intCast(i)) - 1;
+            run *= @as(f64, sl.held_conf[i]);
+            sl.tree_probs[i] = run;
+        }
+        var at: usize = n_main;
+        for (0..2) |j| {
+            const n = sib_len[j];
+            if (n == 0) continue;
+            var p: f64 = sl.sib_p[j];
+            for (0..n) |d| {
+                tokens[at + d] = sl.sib_ids[j][d];
+                parents[at + d] = if (d == 0) -1 else @intCast(at + d - 1);
+                if (d > 0) p *= @as(f64, sl.sib_c[j][d - 1]);
+                sl.tree_probs[at + d] = p;
+            }
+            at += n;
+        }
+        sl.tree_n = @intCast(total);
+        return .{ .count = @intCast(total), .tokens = tokens, .parents = parents };
+    }
+
     fn probabilitiesFn(ptr: *anyopaque, s: *Stream, out: []f64) anyerror!bool {
         const b = self(ptr);
         if (!b.e.hasConfidence()) return false;
-        const conf = b.e.heldConf(try b.slotOf(s));
+        const slot = try b.slotOf(s);
+        const sl = &b.e.slots[slot];
+        if (sl.tree_n > 0 and out.len <= sl.tree_n) {
+            @memcpy(out, sl.tree_probs[0..out.len]);
+            return true;
+        }
+        const conf = b.e.heldConf(slot);
         if (conf.len == 0) return false;
         var run: f64 = 1.0;
         for (out, 0..) |*o, i| {
@@ -305,23 +406,53 @@ pub const Backend = struct {
         var need_logits = false;
         var any_penalties = false;
         for (windows) |w| {
-            if (w.parents != null or w.early) return error.TreeWindowsUnsupported;
+            if (w.early) return error.TreeWindowsUnsupported;
             const i = try b.slotOf(w.stream);
             if (w.held > e.held(i).len) return error.WindowOutOfStep;
-            for (w.positions, 0..) |p, r| if (p != e.cacheLen(i) + r + 1) return error.PositionMismatch;
+            const clen = e.cacheLen(i);
+            if (w.parents == null) {
+                for (w.positions, 0..) |p, r| if (p != clen + r + 1) return error.PositionMismatch;
+            } else {
+                for (w.positions) |p| if (p < clen + 1) return error.PositionMismatch;
+            }
             if (dr.needsLogits(w.stream) or w.masks.len > 0) need_logits = true;
             if (w.stream.penalties.active()) any_penalties = true;
             total += w.rows();
         }
         if (total > R) return error.WindowOutOfStep;
         try b.toks.ensureTotalCapacity(b.gpa, total);
+        var pos_offs: [R]u32 = undefined;
+        var masks_buf: [R]u32 = undefined;
+        var meta_at: usize = 0;
         for (windows) |w| {
             const i = b.by.get(w.stream).?;
             const at = b.toks.items.len;
             b.toks.appendAssumeCapacity(w.pending);
             b.toks.appendSliceAssumeCapacity(e.held(i)[0..w.held]);
             b.toks.appendSliceAssumeCapacity(w.tokens);
-            try b.wins.append(b.gpa, .{ .slot = i, .tokens = b.toks.items[at..] });
+            const wr = w.rows();
+            if (w.parents) |pars| {
+                const clen = e.cacheLen(i);
+                for (0..wr) |r| {
+                    pos_offs[meta_at + r] = @intCast(w.positions[r] - 1 - clen);
+                    var m: u32 = 0;
+                    var cur: i32 = @intCast(r);
+                    while (cur >= 0) {
+                        m |= @as(u32, 1) << @intCast(cur);
+                        cur = pars[@intCast(cur)];
+                    }
+                    masks_buf[meta_at + r] = m;
+                }
+                try b.wins.append(b.gpa, .{
+                    .slot = i,
+                    .tokens = b.toks.items[at..],
+                    .pos_off = pos_offs[meta_at..][0..wr],
+                    .tree_mask = masks_buf[meta_at..][0..wr],
+                });
+                meta_at += wr;
+            } else {
+                try b.wins.append(b.gpa, .{ .slot = i, .tokens = b.toks.items[at..] });
+            }
         }
         if (any_penalties) {
             b.drawer.penalties.clear();
@@ -354,11 +485,9 @@ pub const Backend = struct {
     fn keep(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
         const b = self(ptr);
         for (windows, paths) |w, path| {
-            for (path, 0..) |r, k| if (r != k) return error.TreeWindowsUnsupported;
             const slot = try b.slotOf(w.stream);
-            const kept: u32 = @intCast(path.len);
-            // Always replicate `.keep` to Rank 1 (Rank 0 skips re-absorbing if already absorbed early in draft).
-            try fl.keep(b.e, slot, kept, w.stream.drafts);
+            // Always replicate `.keep` (with tree path) to Rank 1; Rank 0 skips re-work if already kept in draft.
+            try fl.keepPath(b.e, slot, path, w.stream.drafts);
         }
     }
 
@@ -369,7 +498,6 @@ pub const Backend = struct {
         b.reqs.clearRetainingCapacity();
         for (requests, 0..) |r, k| {
             if (r.early or r.lanes != null or r.ranks) return error.TreeDraftsUnsupported;
-            if (r.rows) |path| for (path, 0..) |x, j| if (x != j) return error.TreeDraftsUnsupported;
             const follow: []const u32 = if (r.first) |f| blk: {
                 ones[k] = switch (f) {
                     .handle => |h| try read(b, h),
@@ -380,7 +508,7 @@ pub const Backend = struct {
             try b.reqs.append(b.gpa, .{
                 .slot = try b.slotOf(r.stream),
                 .prompt = r.rows == null,
-                .absorb_rows = if (r.rows) |path| @intCast(path.len) else 0,
+                .absorb_path = r.rows orelse &.{},
                 .follow = follow,
                 .depth = @min(r.depth, b.e.draftDepth()),
             });

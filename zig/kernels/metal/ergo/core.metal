@@ -156,11 +156,12 @@ struct ErgoAttnArgs {
   float scale, pad;
 };
 
-// Multi-row GQA Flash Attention over per-slot ring (local 512) or full causal (global) BF16 KV cache.
+// Multi-row GQA Flash Attention over per-slot ring (local 512) or full causal (global) BF16 KV cache (chain or tree).
 kernel void ergo_flash_attn(const device bfloat* q_in [[buffer(0)]], const device bfloat* k_cache [[buffer(1)]],
                             const device bfloat* v_cache [[buffer(2)]], const device uint* seq_lens [[buffer(3)]],
                             const device uint* slots [[buffer(4)]], device bfloat* out [[buffer(5)]],
-                            constant ErgoAttnArgs& a [[buffer(6)]], uint2 gid [[threadgroup_position_in_grid]],
+                            constant ErgoAttnArgs& a [[buffer(6)]], const device uint4* tree_info [[buffer(7)]],
+                            uint2 gid [[threadgroup_position_in_grid]],
                             ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
   constexpr uint D = 128u;
   const uint head = gid.x, row = gid.y;
@@ -171,17 +172,17 @@ kernel void ergo_flash_attn(const device bfloat* q_in [[buffer(0)]], const devic
 
   const uint slot = slots[row];
   const uint total_seq = seq_lens[row];
-  const uint sw_start = (a.sliding_window != 0 && total_seq > a.sliding_window) ? (total_seq - a.sliding_window) : 0u;
+  const uint4 ti = tree_info[row];
+  const uint log_seq = (ti.z != 0u) ? ti.x : total_seq;
+  const uint sw_start = (a.sliding_window != 0 && log_seq > a.sliding_window) ? (log_seq - a.sliding_window) : 0u;
   const ulong slot_base = ulong(slot) * a.kv_slot_stride;
   const ulong kv_stride = ulong(a.num_kv_heads) * D;
   const ulong kh_off = ulong(kv_head) * D;
 
   float m_val = -INFINITY, l_val = 0.0f;
   float4 av = float4(0.0f);
-  uint t = uint(sg);
-  if (t < sw_start) t += ((sw_start - t + 3u) & ~3u);
-  for (; t < total_seq; t += 4u) {
-    uint pos = (a.ring_size != 0) ? (t % a.ring_size) : t;
+  auto step = [&](uint phys_t) {
+    uint pos = (a.ring_size != 0) ? (phys_t % a.ring_size) : phys_t;
     const ulong kv_i = (slot_base + pos) * kv_stride + kh_off;
     float4 kv = float4(((const device bfloat4*)(k_cache + kv_i))[lane]);
     float s = simd_sum(ergo_fma4(qv, kv, 0.0f));
@@ -192,8 +193,13 @@ kernel void ergo_flash_attn(const device bfloat* q_in [[buffer(0)]], const devic
     m_val = nm;
     float4 vv = float4(((const device bfloat4*)(v_cache + kv_i))[lane]);
     av = fma(av, float4(al), float4(pr) * vv);
-  }
-
+  };
+  const uint p_end = (ti.z != 0u) ? ti.y : total_seq;
+  uint t = uint(sg);
+  if (t < sw_start) t += ((sw_start - t + 3u) & ~3u);
+  for (; t < p_end; t += 4u) step(t);
+  for (uint m = ti.z, lp = ti.y; m != 0u; m &= m - 1u, ++lp)
+    if (lp >= sw_start && (lp & 3u) == uint(sg)) step(ti.y + ctz(m));
   threadgroup float tg_m[4], tg_l[4];
   threadgroup float4 tg_a[4][32];
   if (lane == 0) { tg_m[sg] = m_val; tg_l[sg] = l_val; }
@@ -345,12 +351,36 @@ kernel void ergo_bf16_gemm(const device bfloat* x [[buffer(0)]], const device bf
   }
 }
 
-inline float4 ergo_load_peer4(device atomic_uint* peer, ulong at4) {
-  const ulong b = at4 << 2;
-  return float4(as_type<float>(atomic_load_explicit(&peer[b], memory_order_relaxed)),
-                as_type<float>(atomic_load_explicit(&peer[b + 1u], memory_order_relaxed)),
-                as_type<float>(atomic_load_explicit(&peer[b + 2u], memory_order_relaxed)),
-                as_type<float>(atomic_load_explicit(&peer[b + 3u], memory_order_relaxed)));
+inline uint ergo_i16_scale_bytes(uint H) { return (((H >> 7) * 4u + 15u) & ~15u); }
+inline ulong ergo_i16_row_bytes(uint H) { return ulong(ergo_i16_scale_bytes(H)) + ulong(H) * 2ul; }
+
+struct ErgoPackI16Args { uint rows, hidden, pad0, pad1; };
+
+// Block-128 scaled INT16 RDMA packer: 1024 threads/row (32 simdgroups), 15-bit precision, zero TG barriers.
+kernel void ergo_pack_i16(const device float* src [[buffer(0)]], device uchar* dst [[buffer(1)]],
+                          constant ErgoPackI16Args& a [[buffer(2)]], uint2 gid [[threadgroup_position_in_grid]],
+                          ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+  const uint row = gid.y;
+  if (row >= a.rows) return;
+  const uint H = a.hidden, blocks = H >> 7, sb = ergo_i16_scale_bytes(H);
+  device uchar* row_dst = dst + ulong(row) * (ulong(sb) + ulong(H) * 2ul);
+  device float* scales = reinterpret_cast<device float*>(row_dst);
+  device short4* quants = reinterpret_cast<device short4*>(row_dst + sb);
+  const device float4* src4 = reinterpret_cast<const device float4*>(src + ulong(row) * H);
+  for (uint b = uint(sg); b < blocks; b += 32u) {
+    const uint i = b * 32u + uint(lane);
+    const float4 v = src4[i];
+    const float amax = simd_max(max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w))));
+    const float inv = (amax > 0.0f) ? (32767.0f / amax) : 0.0f;
+    if (lane == 0u) scales[b] = amax * (1.0f / 32767.0f);
+    quants[i] = short4(clamp(rint(v * inv), -32767.0f, 32767.0f));
+  }
+}
+
+inline float4 ergo_load_peer_i16_4(device atomic_uint* peer, ulong q_u32_off, float sc) {
+  const short2 p0 = as_type<short2>(atomic_load_explicit(&peer[q_u32_off], memory_order_relaxed));
+  const short2 p1 = as_type<short2>(atomic_load_explicit(&peer[q_u32_off + 1ul], memory_order_relaxed));
+  return float4(float(p0.x), float(p0.y), float(p1.x), float(p1.y)) * sc;
 }
 
 struct ErgoResidualArgs {
@@ -424,8 +454,8 @@ kernel void ergo_residual_norm_single(const device float* branch_f32 [[buffer(0)
   }
 }
 
-// Fused 2-Mac 1024-thread atomic-coherent peer read + optional shared RMSNorm + spherical residual + next norm.
-kernel void ergo_pair_residual_norm(const device float* mine [[buffer(0)]], device atomic_uint* peer [[buffer(1)]],
+// Fused 2-Mac 1024-thread Block-128 INT16 atomic peer read + optional shared RMSNorm + spherical residual + next norm.
+kernel void ergo_pair_residual_norm(const device uchar* mine [[buffer(0)]], device atomic_uint* peer [[buffer(1)]],
                                     const device float* shared_scale [[buffer(2)]], const device float* post_w [[buffer(3)]],
                                     const device float* res_scale [[buffer(4)]], const device float* next_w [[buffer(5)]],
                                     device float* residual [[buffer(6)]], device bfloat* next_in [[buffer(7)]],
@@ -434,10 +464,10 @@ kernel void ergo_pair_residual_norm(const device float* mine [[buffer(0)]], devi
                                     ushort lane [[thread_index_in_simdgroup]]) {
   const uint row = gid.y;
   if (row >= a.rows) return;
-  const uint H = a.hidden, h4 = H >> 2;
-  const ulong off4 = (ulong(row) * H) >> 2, sh4 = (ulong(a.rows) * H) >> 2;
+  const uint H = a.hidden, h4 = H >> 2, blocks = H >> 7, sb = ergo_i16_scale_bytes(H);
+  const ulong rb = ulong(sb) + ulong(H) * 2ul, row_off = ulong(row) * rb, sh_off = ulong(a.rows) * rb;
+  const ulong off4 = (ulong(row) * H) >> 2;
   threadgroup float sh[32];
-  const device float4* m4 = (const device float4*)mine;
   const device float4 *ss4 = (const device float4*)shared_scale, *pw4 = (const device float4*)post_w;
   const device float4 *rs4 = (const device float4*)res_scale, *nw4 = (const device float4*)next_w;
   device float4* res4 = (device float4*)residual;
@@ -446,13 +476,20 @@ kernel void ergo_pair_residual_norm(const device float* mine [[buffer(0)]], devi
   float4 bv[2], sv[2];
   float sq_s = 0.0f;
   for (uint j = 0; j < 2u; ++j) {
-    uint i = tid + j * 1024u;
-    if (i < h4) {
-      ulong at = off4 + i;
-      float4 mv = m4[at], pv = ergo_load_peer4(peer, at);
+    const uint b = uint(sg) + j * 32u;
+    const uint i = tid + j * 1024u;
+    if (b < blocks) {
+      const float msc = ((const device float*)(mine + row_off))[b];
+      const float psc = simd_broadcast_first(as_type<float>(atomic_load_explicit(&peer[(row_off >> 2) + b], memory_order_relaxed)));
+      const float4 mv = float4(((const device short4*)(mine + row_off + sb))[i]) * msc;
+      const float4 pv = ergo_load_peer_i16_4(peer, ((row_off + sb) >> 2) + ulong(i) * 2ul, psc);
       bv[j] = float4(bfloat4(a.rank == 0 ? (mv + pv) : (pv + mv)));
       if (a.has_shared != 0) {
-        float4 smv = m4[sh4 + at], spv = ergo_load_peer4(peer, sh4 + at);
+        const ulong sr = row_off + sh_off;
+        const float smsc = ((const device float*)(mine + sr))[b];
+        const float spsc = simd_broadcast_first(as_type<float>(atomic_load_explicit(&peer[(sr >> 2) + b], memory_order_relaxed)));
+        const float4 smv = float4(((const device short4*)(mine + sr + sb))[i]) * smsc;
+        const float4 spv = ergo_load_peer_i16_4(peer, ((sr + sb) >> 2) + ulong(i) * 2ul, spsc);
         sv[j] = float4(bfloat4(a.rank == 0 ? (smv + spv) : (spv + smv)));
         sq_s = ergo_fma4(sv[j], sv[j], sq_s);
       }
@@ -501,26 +538,19 @@ kernel void ergo_argmax_single(const device float* logits [[buffer(0)]], constan
                                ushort lane [[thread_index_in_simdgroup]]) {
   if (r >= rv.x) return;
   const device float* row = logits + ulong(r) * rv.y;
-  float best = -INFINITY;
-  uint best_i = 0u;
-  for (uint i = tid; i < rv.y; i += 1024u) {
-    float v = row[i];
-    if (v > best) { best = v; best_i = i; }
-  }
+  float best = -INFINITY; uint best_i = 0u;
+  for (uint i = tid; i < rv.y; i += 1024u) { float v = row[i]; if (v > best) { best = v; best_i = i; } }
   for (ushort o = 16; o > 0; o >>= 1) {
-    float ob = simd_shuffle_xor(best, o);
-    uint oi = simd_shuffle_xor(best_i, o);
+    float ob = simd_shuffle_xor(best, o); uint oi = simd_shuffle_xor(best_i, o);
     if (ob > best || (ob == best && oi < best_i)) { best = ob; best_i = oi; }
   }
-  threadgroup float vb[32];
-  threadgroup uint vi[32];
+  threadgroup float vb[32]; threadgroup uint vi[32];
   if (lane == 0) { vb[sg] = best; vi[sg] = best_i; }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (sg != 0) return;
   best = vb[lane]; best_i = vi[lane];
   for (ushort o = 16; o > 0; o >>= 1) {
-    float ob = simd_shuffle_xor(best, o);
-    uint oi = simd_shuffle_xor(best_i, o);
+    float ob = simd_shuffle_xor(best, o); uint oi = simd_shuffle_xor(best_i, o);
     if (ob > best || (ob == best && oi < best_i)) { best = ob; best_i = oi; }
   }
   if (lane == 0) picks[r] = best_i;
