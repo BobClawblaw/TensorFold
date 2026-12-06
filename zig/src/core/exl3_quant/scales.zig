@@ -151,6 +151,44 @@ pub fn computeScales(
     return .{ .suh = suh, .svh = svh };
 }
 
+/// Scales W_rot down and svh up when block RMS or peak exceeds codebook range (prevents LDLQ clipping).
+pub fn guardRotatedClip(w_rot: []f32, svh: []f16, k: usize, n: usize, codebook: params.Codebook) f32 {
+    std.debug.assert(k % hadamard_dim == 0 and w_rot.len == k * n and svh.len == n);
+    const cb_rms = params.codebookRms(codebook);
+    const cb_max = params.codebookMax(codebook);
+    const blocks = k / hadamard_dim;
+    const block_elems = hadamard_dim * n;
+    const inv_block = 1.0 / @as(f64, @floatFromInt(block_elems));
+    var max_abs: f64 = 0.0;
+    var max_block_rms: f64 = 0.0;
+    for (0..blocks) |b| {
+        const slice = w_rot[b * block_elems ..][0..block_elems];
+        var sum_sq: f64 = 0.0;
+        for (slice) |v| {
+            const av: f64 = @abs(v);
+            if (av > max_abs) max_abs = av;
+            sum_sq += av * av;
+        }
+        const b_rms = @sqrt(sum_sq * inv_block);
+        if (b_rms > max_block_rms) max_block_rms = b_rms;
+    }
+    const guard = @max(1.0, @max(max_abs / (1.5 * cb_max), max_block_rms / (1.10 * cb_rms)));
+    if (guard <= 1.05 or !std.math.isFinite(guard)) return 1.0;
+    // Clamp guard so no svh entry overflows fp16.
+    var max_svh: f64 = 0.0;
+    for (svh) |s| max_svh = @max(max_svh, @abs(@as(f64, @floatCast(s))));
+    const eff_guard = if (max_svh > 0.0) @min(guard, max_f16_scale / max_svh) else 1.0;
+    if (eff_guard <= 1.05) return 1.0;
+    for (svh) |*s| {
+        const cur: f64 = @floatCast(s.*);
+        const sign: f32 = if (cur < 0.0) -1.0 else 1.0;
+        s.* = clampScaleF16(sign, @abs(cur) * eff_guard);
+    }
+    const inv_g: f32 = @floatCast(1.0 / eff_guard);
+    for (w_rot) |*v| v.* *= inv_g;
+    return @floatCast(eff_guard);
+}
+
 /// 128-point normalized Sylvester Hadamard transform in-place (fp32, factor 1/sqrt(128)).
 pub fn fwht128InPlace(x: *[hadamard_dim]f32) void {
     var len: usize = 1;

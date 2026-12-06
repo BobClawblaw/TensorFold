@@ -396,6 +396,9 @@ pub const Quantizer = struct {
             enc.end();
             try finishCommandBuffer(cmd);
         }
+        if (scales.guardRotatedClip(w_rot_buf.slice(f32, total), sc.svh, k_pad, n_pad, opts.codebook) > 1.0) {
+            for (svh_buf.slice(f32, n_pad), sc.svh) |*d, s| d.* = @floatCast(s);
+        }
 
         var t_buf_opt: ?mtl.Buffer = null;
         var u_buf_opt: ?mtl.Buffer = null;

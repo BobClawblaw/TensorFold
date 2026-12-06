@@ -125,6 +125,16 @@ pub fn codebookRms(cb: Codebook) f64 {
     return @sqrt(sum_sq / @as(f64, num_states));
 }
 
+/// Computes the maximum absolute fp16 value representable by a codebook.
+pub fn codebookMax(cb: Codebook) f64 {
+    var max_v: f64 = 0.0;
+    for (0..num_states) |s| {
+        const av: f64 = @abs(@as(f64, @floatCast(format.codebookValue(cb, @intCast(s)))));
+        if (av > max_v) max_v = av;
+    }
+    return max_v;
+}
+
 /// Builds the full 65,536-entry fp32 codebook lookup table matching exl3_format bit-exact.
 pub fn buildCodebookTable(cb: Codebook, out: *[num_states]f32) void {
     for (0..num_states) |s| {

@@ -196,7 +196,7 @@ def _extract_array_2d(
         import torch  # type: ignore
 
         target_dt = torch.float32 if typecode == "f" else torch.float64
-        t = obj.detach().to(device="cpu", dtype=target_dt).contiguous()
+        t = obj.detach().cpu().to(dtype=target_dt).contiguous()
         if t.ndim != 2:
             raise ValueError(f"Expected 2D tensor, got shape {tuple(t.shape)}")
         ptr = ctypes.cast(t.data_ptr(), ctypes.POINTER(ctype))

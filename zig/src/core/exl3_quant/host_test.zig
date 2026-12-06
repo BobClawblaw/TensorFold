@@ -536,3 +536,30 @@ test "safetensors_writer emits single and multi-shard EXL3 checkpoints admitted 
     }
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, abort_dir, .{}));
 }
+
+test "guardRotatedClip leaves well-scaled W_rot intact and scales down heavy-tail outliers" {
+    const gpa = std.testing.allocator;
+    const k: usize = 256;
+    const n: usize = 128;
+    const cb_max = params.codebookMax(.mul1);
+    try std.testing.expect(cb_max > 3.0 and cb_max < 4.0);
+
+    const w_rot = try gpa.alloc(f32, k * n);
+    defer gpa.free(w_rot);
+    const svh = try gpa.alloc(f16, n);
+    defer gpa.free(svh);
+
+    // Well-scaled matrix within codebook range must remain untouched (guard == 1.0).
+    for (w_rot, 0..) |*v, i| v.* = if ((i & 1) == 0) 0.8 else -0.8;
+    @memset(svh, @as(f16, 1.0));
+    try std.testing.expectEqual(@as(f32, 1.0), scales.guardRotatedClip(w_rot, svh, k, n, .mul1));
+    try std.testing.expectEqual(@as(f16, 1.0), svh[0]);
+
+    // Block 0 with 2.4x RMS and 10.0 peak must scale W_rot down and svh up reciprocally.
+    for (w_rot[0 .. 128 * n], 0..) |*v, i| v.* = if ((i & 1) == 0) 2.4 else -2.4;
+    w_rot[0] = 10.0;
+    const g = scales.guardRotatedClip(w_rot, svh, k, n, .mul1);
+    try std.testing.expect(g > 2.0);
+    try std.testing.expectApproxEqRel(@as(f64, g), @as(f64, @floatCast(svh[0])), 1e-2);
+    try std.testing.expect(@abs(w_rot[0]) <= @as(f32, @floatCast(1.55 * cb_max)));
+}

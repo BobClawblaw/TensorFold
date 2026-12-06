@@ -214,7 +214,14 @@ fn writeNpyF64(io: Io, path: []const u8, data: []const f64, dim: usize) !void {
     defer file.close(io);
     try file.writeStreamingAll(io, prefix[0..total_hdr]);
     if (comptime builtin.cpu.arch.endian() == .little) {
-        try file.writeStreamingAll(io, std.mem.sliceAsBytes(data));
+        const bytes = std.mem.sliceAsBytes(data);
+        var off: usize = 0;
+        const max_chunk: usize = 64 << 20;
+        while (off < bytes.len) {
+            const take = @min(bytes.len - off, max_chunk);
+            try file.writeStreamingAll(io, bytes[off .. off + take]);
+            off += take;
+        }
     } else {
         var chunk: [4096]u8 = undefined;
         var i: usize = 0;

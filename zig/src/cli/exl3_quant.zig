@@ -310,11 +310,21 @@ fn loadHessianOptional(a: Allocator, io: std.Io, dir: []const u8, prefix: []cons
         defer a.free(filename);
         const path = try std.fs.path.join(a, &.{ dir, filename });
         defer a.free(path);
-        const raw = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(2 << 30)) catch |e| switch (e) {
+        const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |e| switch (e) {
             error.FileNotFound => continue,
             else => return e,
         };
+        defer file.close(io);
+        const fsize: usize = @intCast((try file.stat(io)).size);
+        if (fsize > (8 << 30)) return error.StreamTooLong;
+        const raw = try a.alloc(u8, fsize);
         defer a.free(raw);
+        var off: usize = 0;
+        while (off < fsize) {
+            const n = @min(fsize - off, 64 << 20);
+            if (try file.readPositionalAll(io, raw[off..][0..n], off) != n) return error.EndOfStream;
+            off += n;
+        }
         const arr = try core.npy.parse(raw);
         if (arr.rank != 2 or arr.shape[0] != k or arr.shape[1] != k) return error.InvalidHessianShape;
         const elems = k * k;
@@ -397,9 +407,8 @@ fn emitOneLinear(
     snr_sum.* += layer.stats.snr_db;
     const mode_tag: []const u8 = if (layer.stats.data_free) "data-free" else "ldlq";
     const bpw: f64 = @as(f64, @floatFromInt(halves)) * 0.5;
-    try out.print("  [{d}] {s} ({d}x{d}, {d:.1}bpw) snr={d:.2} dB ({s})\n", .{
-        q_count.*, prefix, k_orig, n_orig, bpw, layer.stats.snr_db, mode_tag,
-    });
+    try out.print("  [{d}] {s} ({d}x{d}, {d:.1}bpw) snr={d:.2} dB ({s})\n", .{ q_count.*, prefix, k_orig, n_orig, bpw, layer.stats.snr_db, mode_tag });
+    try out.flush();
 }
 
 fn runQuant(a: Allocator, io: std.Io, out: *std.Io.Writer, err: *std.Io.Writer, env: ?*const Environ, o: Options) !u8 {
