@@ -116,7 +116,7 @@ kernel void ergo_mxfp4_routed(const device bfloat* x [[buffer(0)]], const device
     }
 }
 
-struct ErgoCombineArgs { uint rows, hidden, top_k, e_lo, e_hi; float eps; uint out_bf16, pad; };
+struct ErgoCombineArgs { uint rows, hidden, top_k, e_lo, e_hi; float eps; };
 
 // 1024-thread float4 per-expert RMSNorm on local [e_lo, e_hi) experts + weighted FP32 sum into dst_f32[rows, hidden].
 kernel void ergo_expert_rmsnorm_combine_f32(const device float* expert_out [[buffer(0)]],
@@ -164,7 +164,7 @@ kernel void ergo_expert_rmsnorm_combine_f32(const device float* expert_out [[buf
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  const ulong row4 = (ulong(row) * H) >> 2;
+  device float4* dst = (device float4*)(dst_f32 + ulong(row) * H);
   for (uint i = tid; i < h4; i += 1024u) {
     float4 acc = float4(0.0f);
     for (uint k = 0; k < a.top_k; ++k) {
@@ -174,7 +174,7 @@ kernel void ergo_expert_rmsnorm_combine_f32(const device float* expert_out [[buf
       float4 ns = ((const device float4*)(norm_scale + ulong(tg_le[k]) * H))[i];
       acc = fma(float4(tg_w[k]), float4(bfloat4(yv * tg_inv[k] * ns)), acc);
     }
-    if (a.out_bf16 != 0) ((device bfloat4*)dst_f32)[row4 + i] = bfloat4(acc); else ((device float4*)dst_f32)[row4 + i] = acc;
+    dst[i] = acc;
   }
 }
 

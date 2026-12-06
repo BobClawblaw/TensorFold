@@ -65,7 +65,7 @@ pub const Engine = struct {
         const device = try mtl.Device.init();
         errdefer device.deinit();
 
-        // Paired mode exchanges [2, prompt_rows, 8192] BF16 partials or [max_rows, vlen] FP32 logits via events.
+        // Paired mode exchanges [2, prompt_rows, 8192] FP32 partials or [max_rows, vlen] FP32 logits via events.
         const pair: ?*pr.Pair = if (speed_up) |sp| blk: {
             const p = try pr.Pair.init(gpa, io, device, sp, 2 * @as(usize, gpu.prompt_rows) * 8192 * 4);
             errdefer {
