@@ -25,6 +25,7 @@ pub fn encode(
     world: u32,
     rank: u32,
     rows: u32,
+    contiguous_prefill: bool,
 ) !void {
     var enc = enc_ptr.*;
     defer enc_ptr.* = enc;
@@ -71,7 +72,8 @@ pub fn encode(
     enc.dispatchGroups(.{ .width = qh + kvh, .height = rows }, .{ .width = 32 });
     enc.barrier();
 
-    enc.setPipeline(K.flash_attn);
+    const use_prefill_attn = contiguous_prefill and K.flash_attn_prefill_m4 != null;
+    enc.setPipeline(if (use_prefill_attn) K.flash_attn_prefill_m4.? else K.flash_attn);
     enc.setBuffer(s.q_bf16, 0, 0);
     enc.setBuffer(k_buf, kv_off, 1);
     enc.setBuffer(v_buf, kv_off, 2);
@@ -87,7 +89,7 @@ pub fn encode(
         .kv_slot_stride = kv_slot_stride,
         .scale = attn_scale,
     }, 6);
-    enc.dispatchGroups(.{ .width = qh, .height = rows }, .{ .width = 128 });
+    enc.dispatchGroups(.{ .width = qh, .height = if (use_prefill_attn) (rows + 31) / 32 else rows }, .{ .width = 128 });
     enc.barrier();
 
     // 2. Output projection wo -> pair.part() (or s.delta_f32) + Spherical Residual Boundary 1 -> ffn_norm
@@ -98,7 +100,7 @@ pub fn encode(
 
     if (pair) |p| {
         enc.end();
-        const ex = try p.beginExchange(queue, cb_ptr, @as(usize, rows) * H * 4);
+        const ex = p.asyncExchange(queue, cb_ptr, @as(usize, rows) * H * 4);
         enc = cb_ptr.compute(if (l.is_moe) .concurrent else .serial);
         K.residualPair(
             enc,
@@ -144,7 +146,7 @@ pub fn encode(
 
         if (pair) |p| {
             enc.end();
-            const ex = try p.beginExchange(queue, cb_ptr, @as(usize, rows) * H * 4);
+            const ex = p.asyncExchange(queue, cb_ptr, @as(usize, rows) * H * 4);
             enc = cb_ptr.compute(.serial);
             K.residualPair(enc, ex, l.norms_buf, l.post_ffn_norm_off, l.norms_buf, l.post_ffn_norm_off, l.norms_buf, l.post_ffn_scale_off, next_norm_buf, next_norm_off, s.res_f32, s.normed_bf16, rows, H, false, has_next_norm, c.rms_norm_eps);
         } else {
@@ -240,7 +242,7 @@ pub fn encode(
     // 3d. Batched RDMA exchange of [routed_partial, shared_partial] + Spherical Residual Boundary 2
     if (pair) |p| {
         enc.end();
-        const ex = try p.beginExchange(queue, cb_ptr, 2 * @as(usize, rows) * H * 4);
+        const ex = p.asyncExchange(queue, cb_ptr, 2 * @as(usize, rows) * H * 4);
         enc = cb_ptr.compute(.serial);
         K.residualPair(enc, ex, l.norms_buf, l.shared_norm_off, l.norms_buf, l.post_ffn_norm_off, l.norms_buf, l.post_ffn_scale_off, next_norm_buf, next_norm_off, s.res_f32, s.normed_bf16, rows, H, true, has_next_norm, c.rms_norm_eps);
     } else {

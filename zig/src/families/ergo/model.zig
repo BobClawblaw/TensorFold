@@ -29,6 +29,7 @@ pub const Model = struct {
     world: u32,
     rank: u32,
     bytes: u64 = 0,
+    last_local_logits_off: usize = 0,
     last_peer_logits_off: usize = 0,
 
     pub fn load(
@@ -43,8 +44,9 @@ pub const Model = struct {
         const c = try cfg.Config.load(gpa, io, dir);
         const world: u32 = if (pair != null) 2 else 1;
         const rank: u32 = if (pair) |p| p.rank else 0;
-        const queue = try device.queue();
+        const queue = device.queue4() catch try device.queue();
         errdefer queue.deinit();
+        if (queue.isMetal4()) std.log.info("ergo rank {d}/{d}: Metal 4 command queue", .{ rank, world });
         var K = try kn.Kernels.load(device);
         errdefer K.deinit();
         var ck = try sr.ShardReader.open(gpa, io, dir);
@@ -110,12 +112,15 @@ pub const Model = struct {
     /// Copy full-vocab FP32 logits for `row` after a `gather_logits=true` forward call (Rank 0 or single-Mac).
     pub fn copyLogitRow(m: *const Model, row: usize, dst: []f32) void {
         const v0: usize = m.vocab.vocab_part.len();
-        const local: [*]const f32 = @ptrCast(@alignCast(m.scratch.logits_f32.contents()));
-        @memcpy(dst[0..v0], local[row * v0 ..][0..v0]);
         if (m.pair) |p| {
+            const local: [*]const f32 = @ptrCast(@alignCast(p.win.ptr + m.last_local_logits_off));
+            @memcpy(dst[0..v0], local[row * v0 ..][0..v0]);
             const v1: usize = m.c.vocabRange(m.world, 1).len();
             const peer: [*]const f32 = @ptrCast(@alignCast(p.win.ptr + m.last_peer_logits_off));
             @memcpy(dst[v0..][0..v1], peer[row * v1 ..][0..v1]);
+        } else {
+            const local: [*]const f32 = @ptrCast(@alignCast(m.scratch.logits_f32.contents()));
+            @memcpy(dst[0..v0], local[row * v0 ..][0..v0]);
         }
     }
 
@@ -140,10 +145,18 @@ pub const Model = struct {
         @memcpy(m.scratch.slots.slice(u32, rows), slots);
         ref.ropeTable(m.scratch.cos_sin.slice([2]f32, @as(usize, rows) * (m.c.head_dim / 2)), positions, m.c.head_dim, m.c.rope_theta);
 
+        const contiguous_prefill = blk: {
+            if (rows < 16) break :blk false;
+            const s0 = slots[0];
+            const l0 = seq_lens[0];
+            for (1..rows) |i| if (slots[i] != s0 or seq_lens[i] != l0 + @as(u32, @intCast(i))) break :blk false;
+            break :blk true;
+        };
+
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
         var cb = m.queue.commandBuffer();
-        var enc = cb.compute(.serial);
+        var enc = cb.compute(.concurrent);
 
         // 1. Embedding -> FP32 residual + L0 pre-attention RMSNorm
         enc.setPipeline(m.K.embed_norm);
@@ -161,13 +174,13 @@ pub const Model = struct {
         enc.dispatchGroups(.{ .width = 1, .height = rows }, .{ .width = 256 });
         enc.barrier();
 
-        // 2. All 64 layers (plus optional DSpark residual taps after layers [1, 16, 31, 46, 61])
+        // 2. All 64 layers (async pipelined MTL4 CBs on 2-Mac pair; 8-layer CBs on single-Mac).
         const cb_stride: usize = 8;
         for (0..m.layers.len) |li| {
             const has_next = (li + 1 < m.layers.len) or want_logits;
             const next_buf = if (li + 1 < m.layers.len) m.layers[li + 1].norms_buf else m.vocab.final_norm;
             const next_off = if (li + 1 < m.layers.len) m.layers[li + 1].attn_norm_off else 0;
-            try ly.encode(m.queue, &cb, &enc, &m.K, &m.c, &m.layers[li], next_buf, next_off, has_next, &m.kv, &m.scratch, m.pair, m.world, m.rank, rows);
+            try ly.encode(m.queue, &cb, &enc, &m.K, &m.c, &m.layers[li], next_buf, next_off, has_next, &m.kv, &m.scratch, m.pair, m.world, m.rank, rows, contiguous_prefill);
             if (taps) |th| {
                 th.encode(th.ctx, enc, li, m.scratch.res_f32, m.scratch.taps_bf16, rows);
                 enc.barrier();
@@ -180,59 +193,59 @@ pub const Model = struct {
             }
         }
 
-        // 3. Vocab-sharded LM head + GPU argmax (fast path) or FP32 logits RDMA gather (sampling/penalties/grammar)
+        // 3. Vocab-sharded LM head + async SharedEvent GPU argmax or direct RDMA FP32 logits gather
         const logit_rows: u32 = if (want_logits) (if (all_row_logits) rows else 1) else 0;
-        var enc_open = true;
         var gathered_pair = false;
         if (want_logits) {
             const in_off: usize = if (all_row_logits) 0 else @as(usize, rows - 1) * m.c.hidden_size * 2;
             const vlen = m.vocab.vocab_part.len();
-            m.K.bf16Linear(enc, m.scratch.normed_bf16, in_off, m.vocab.lm_head, 0, m.scratch.logits_f32, 0, logit_rows, m.c.hidden_size, vlen, true);
-            enc.barrier();
-            if (gather_logits) {
-                if (m.pair) |p| {
-                    const logit_bytes: usize = @as(usize, logit_rows) * vlen * 4;
-                    const dst = p.part();
-                    enc.end();
-                    enc_open = false;
-                    const b = cb.blit();
-                    b.copy(m.scratch.logits_f32, 0, dst.buf, dst.off, logit_bytes);
-                    b.end();
-                    const ex = try p.beginExchange(m.queue, &cb, logit_bytes);
-                    m.last_peer_logits_off = ex.recv_off;
-                    gathered_pair = true;
-                }
-            } else if (m.pair) |p| {
+            if (gather_logits and m.pair != null) {
+                const p = m.pair.?;
+                const logit_bytes: usize = @as(usize, logit_rows) * vlen * 4;
                 const dst = p.part();
-                enc.setPipeline(m.K.pair_argmax);
-                enc.setBuffer(m.scratch.logits_f32, 0, 0);
-                enc.setValue([4]u32{ vlen, m.vocab.vocab_part.lo, vlen, 0 }, 1);
-                enc.setBuffer(dst.buf, dst.off, 2);
-                enc.dispatchGroups(.{ .width = logit_rows }, .{ .width = 1024 });
+                m.K.bf16Linear(enc, m.scratch.normed_bf16, in_off, m.vocab.lm_head, 0, dst.buf, dst.off, logit_rows, m.c.hidden_size, vlen, true);
                 enc.end();
-                const ex = try p.beginExchange(m.queue, &cb, @as(usize, logit_rows) * 8);
-                enc = cb.compute(.serial);
-                enc.setPipeline(m.K.pair_pick);
-                enc.setBuffer(ex.wbuf, ex.send_off, 0);
-                enc.setBuffer(ex.wbuf, ex.recv_off, 1);
-                enc.setValue(logit_rows, 2);
-                enc.setBuffer(m.scratch.picks_u32, 0, 3);
-                enc.dispatchThreads(.{ .width = logit_rows }, .{ .width = 32 });
+                const ex = try p.finishExchange(cb, logit_bytes);
+                m.last_local_logits_off = ex.send_off;
+                m.last_peer_logits_off = ex.recv_off;
+                gathered_pair = true;
             } else {
-                enc.setPipeline(m.K.argmax_single);
-                enc.setBuffer(m.scratch.logits_f32, 0, 0);
-                enc.setValue([2]u32{ logit_rows, vlen }, 1);
-                enc.setBuffer(m.scratch.picks_u32, 0, 2);
-                enc.dispatchGroups(.{ .width = logit_rows }, .{ .width = 1024 });
+                m.K.bf16Linear(enc, m.scratch.normed_bf16, in_off, m.vocab.lm_head, 0, m.scratch.logits_f32, 0, logit_rows, m.c.hidden_size, vlen, true);
+                enc.barrier();
+                if (!gather_logits) {
+                    if (m.pair) |p| {
+                        const dst = p.part();
+                        enc.setPipeline(m.K.pair_argmax);
+                        enc.setBuffer(m.scratch.logits_f32, 0, 0);
+                        enc.setValue([4]u32{ vlen, m.vocab.vocab_part.lo, vlen, 0 }, 1);
+                        enc.setBuffer(dst.buf, dst.off, 2);
+                        enc.dispatchGroups(.{ .width = logit_rows }, .{ .width = 1024 });
+                        enc.end();
+                        const ex = p.asyncExchange(m.queue, &cb, @as(usize, logit_rows) * 8);
+                        enc = cb.compute(.serial);
+                        enc.setPipeline(m.K.pair_pick);
+                        enc.setBuffer(ex.wbuf, ex.send_off, 0);
+                        enc.setBuffer(ex.wbuf, ex.recv_off, 1);
+                        enc.setValue(logit_rows, 2);
+                        enc.setBuffer(m.scratch.picks_u32, 0, 3);
+                        enc.dispatchThreads(.{ .width = logit_rows }, .{ .width = 32 });
+                    } else {
+                        enc.setPipeline(m.K.argmax_single);
+                        enc.setBuffer(m.scratch.logits_f32, 0, 0);
+                        enc.setValue([2]u32{ logit_rows, vlen }, 1);
+                        enc.setBuffer(m.scratch.picks_u32, 0, 2);
+                        enc.dispatchGroups(.{ .width = logit_rows }, .{ .width = 1024 });
+                    }
+                }
             }
         }
 
-        if (enc_open) enc.end();
         if (!gathered_pair) {
+            enc.end();
             cb.commit();
-            pr.Pair.spinWait(cb, 50);
+            pr.Pair.spinWait(cb, if (rows <= 8) 200 else 50);
             if (cb.failure()) |msg| {
-                std.log.err("ergo rank {d}: GPU failure in final CB: {s}", .{ m.rank, msg });
+                std.log.err("ergo rank {d}: GPU failure in forward CB: {s}", .{ m.rank, msg });
                 return error.GpuFailure;
             }
         }

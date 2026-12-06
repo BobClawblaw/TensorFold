@@ -5,7 +5,7 @@ const exl3 = @import("../../core/exl3_projection.zig");
 const cfg = @import("config.zig");
 
 pub const max_rows: u32 = 16;
-pub const prompt_rows: u32 = 512;
+pub const prompt_rows: u32 = 1024;
 pub const dspark_taps = [5]usize{ 1, 16, 31, 46, 61 };
 
 pub const KvCache = struct {
@@ -151,7 +151,7 @@ pub const Scratch = struct {
         errdefer exl3_scratch.deinit();
         const moe_group = try device.buffer(@max(@as(usize, 16384), ((776 + pairs) * 4 + 63) & ~@as(usize, 63)), opts);
         errdefer moe_group.deinit();
-        const logits_f32 = try device.buffer(@as(usize, max_r) * vocab_part * 4, opts);
+        const logits_f32 = try device.buffer(@as(usize, @max(max_rows, 16)) * vocab_part * 4, opts);
         errdefer logits_f32.deinit();
         const picks_u32 = try device.buffer(@as(usize, max_r) * 4, opts);
         errdefer picks_u32.deinit();

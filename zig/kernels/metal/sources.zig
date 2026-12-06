@@ -102,6 +102,7 @@ pub const glm_dsa_moe_jobs = @embedFile("glm_dsa/moe_jobs.metal");
 pub const ergo_core = @embedFile("ergo/core.metal");
 pub const ergo_moe = @embedFile("ergo/moe.metal");
 pub const ergo_dspark = @embedFile("ergo/dspark.metal");
+pub const ergo_attn_prefill = @embedFile("ergo/attn_prefill.metal");
 pub const core_grammar_mask = @embedFile("core/grammar_mask.metal");
 pub const counter_probe = @embedFile("core/counter_probe.metal");
 

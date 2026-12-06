@@ -360,7 +360,7 @@ pub const Drafter = struct {
             const o_off = if (m.pair) |p| p.part().off else 0;
             m.K.bf16Linear(enc, d.attn_bf16, 0, l.o_proj, 0, o_buf, o_off, blk, qw, H, true);
             enc.barrier();
-            try d.encodeAddNorm(m.queue, &cb, &enc, m.pair, l.norms_buf, l.post_norm_off, blk, H);
+            d.encodeAddNorm(m.queue, &cb, &enc, m.pair, l.norms_buf, l.post_norm_off, blk, H);
             enc.barrier();
 
             m.K.bf16Linear(enc, d.x_bf16, 0, l.gate_proj, 0, d.gate_bf16, 0, blk, H, mp, false);
@@ -381,7 +381,7 @@ pub const Drafter = struct {
             enc.barrier();
             const next_buf = if (li + 1 < d.w.layers.len) d.w.layers[li + 1].norms_buf else d.w.final_norm;
             const next_off = if (li + 1 < d.w.layers.len) d.w.layers[li + 1].in_norm_off else 0;
-            try d.encodeAddNorm(m.queue, &cb, &enc, m.pair, next_buf, next_off, blk, H);
+            d.encodeAddNorm(m.queue, &cb, &enc, m.pair, next_buf, next_off, blk, H);
             enc.barrier();
         }
 
@@ -413,7 +413,7 @@ pub const Drafter = struct {
                 enc.setValue([4]u32{ markov_parts, @intCast(step), 0, 0 }, 4);
                 enc.dispatchGroups(.{ .width = 1 }, .{ .width = 32 });
                 enc.end();
-                const ex = try p.beginExchange(m.queue, &cb, 8);
+                const ex = p.asyncExchange(m.queue, &cb, 8);
                 enc = cb.compute(.concurrent);
                 enc.setPipeline(d.markov_pair_pick);
                 enc.setBuffer(ex.wbuf, ex.send_off, 0);
@@ -445,12 +445,12 @@ pub const Drafter = struct {
         @memcpy(out_drafts[0..n_draft], d.seq_u32.slice(u32, blk + 2)[1 .. n_draft + 1]);
     }
 
-    fn encodeAddNorm(d: *const Drafter, queue: mtl.Queue, cb_ptr: *mtl.CommandBuffer, enc_ptr: *mtl.ComputeEncoder, pair: ?*pr.Pair, norm_buf: mtl.Buffer, norm_off: usize, rows: u32, H: u32) !void {
+    fn encodeAddNorm(d: *const Drafter, queue: mtl.Queue, cb_ptr: *mtl.CommandBuffer, enc_ptr: *mtl.ComputeEncoder, pair: ?*pr.Pair, norm_buf: mtl.Buffer, norm_off: usize, rows: u32, H: u32) void {
         var enc = enc_ptr.*;
         defer enc_ptr.* = enc;
         if (pair) |p| {
             enc.end();
-            const ex = try p.beginExchange(queue, cb_ptr, @as(usize, rows) * H * 4);
+            const ex = p.asyncExchange(queue, cb_ptr, @as(usize, rows) * H * 4);
             enc = cb_ptr.compute(.concurrent);
             enc.setPipeline(d.add_rmsnorm);
             enc.setBuffer(ex.wbuf, ex.send_off, 0);

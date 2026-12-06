@@ -48,29 +48,39 @@ kernel void ergo_dspark_rmsnorm(const device bfloat* x [[buffer(0)]], const devi
   for (uint c = tid; c < a.hidden; c += 256) out[off + c] = bfloat(float(x[off + c]) * inv * w[c]);
 }
 
-// Residual add (single or 2-Mac TP=2 rank-ordered FP32 sum after in-CB SharedEvent sync) + Qwen3 RMSNorm -> BF16.
-kernel void ergo_dspark_add_rmsnorm(const device float* mine [[buffer(0)]], const device float* peer [[buffer(1)]],
+// Residual add (single or 2-Mac atomic peer read after SharedEvent wait) + Qwen3 RMSNorm -> BF16 (float4).
+kernel void ergo_dspark_add_rmsnorm(const device float* mine [[buffer(0)]], device atomic_uint* peer [[buffer(1)]],
                                     const device float* w [[buffer(2)]], device float* residual [[buffer(3)]],
                                     device bfloat* out [[buffer(4)]], constant DsNormArgs& a [[buffer(5)]],
                                     uint2 gid [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                                     ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
   const uint row = gid.y;
   if (row >= a.rows) return;
-  const ulong off = ulong(row) * a.hidden;
+  const uint h4 = a.hidden >> 2;
+  const ulong off4 = (ulong(row) * a.hidden) >> 2;
+  const device float4* m4 = (const device float4*)mine;
+  const device float4* w4 = (const device float4*)w;
+  device float4* r4 = (device float4*)residual;
+  device bfloat4* o4 = (device bfloat4*)out;
   threadgroup float sh[8];
   float sq = 0.0f;
-  for (uint c = tid; c < a.hidden; c += 256) {
-    float d = mine[off + c];
-    if (a.has_pair != 0) {
-      float o = peer[off + c];
-      d = (a.rank == 0) ? (d + o) : (o + d);
+  for (uint c = tid; c < h4; c += 256u) {
+    ulong at = off4 + c;
+    float4 d = m4[at];
+    if (a.has_pair != 0u) {
+      ulong b = at << 2;
+      float4 o = float4(as_type<float>(atomic_load_explicit(&peer[b], memory_order_relaxed)),
+                        as_type<float>(atomic_load_explicit(&peer[b + 1u], memory_order_relaxed)),
+                        as_type<float>(atomic_load_explicit(&peer[b + 2u], memory_order_relaxed)),
+                        as_type<float>(atomic_load_explicit(&peer[b + 3u], memory_order_relaxed)));
+      d = (a.rank == 0u) ? (d + o) : (o + d);
     }
-    float rn = residual[off + c] + d;
-    residual[off + c] = rn;
-    sq = fma(rn, rn, sq);
+    float4 rn = r4[at] + d;
+    r4[at] = rn;
+    sq = fma(rn.x, rn.x, fma(rn.y, rn.y, fma(rn.z, rn.z, fma(rn.w, rn.w, sq))));
   }
   float inv = rsqrt(ds_tg_sum(sq, sh, sg, lane) / float(a.hidden) + a.eps);
-  for (uint c = tid; c < a.hidden; c += 256) out[off + c] = bfloat(residual[off + c] * inv * w[c]);
+  for (uint c = tid; c < h4; c += 256u) o4[off4 + c] = bfloat4(r4[off4 + c] * inv * w4[c]);
 }
 
 struct DsQkArgs {
@@ -143,7 +153,7 @@ struct DsAttnArgs {
   float scale;
 };
 
-// Bidirectional block GQA over [lo_pos .. hi_pos) in per-slot sliding ring (context KV + 8-token draft block KV).
+// Bidirectional block GQA over [lo_pos .. hi_pos) in per-slot sliding ring (vectorized bfloat4).
 kernel void ergo_dspark_attn(const device bfloat* q_in [[buffer(0)]], const device bfloat* k_ring [[buffer(1)]],
                              const device bfloat* v_ring [[buffer(2)]], device bfloat* out [[buffer(3)]],
                              constant DsAttnArgs& a [[buffer(4)]], uint2 gid [[threadgroup_position_in_grid]],
@@ -152,55 +162,44 @@ kernel void ergo_dspark_attn(const device bfloat* q_in [[buffer(0)]], const devi
   const uint head = gid.x, row = gid.y;
   if (head >= a.num_heads || row >= a.rows) return;
   const uint kv_head = head / (a.num_heads / a.num_kv_heads);
-  const device bfloat* qp = q_in + (ulong(row) * a.num_heads + head) * D;
-  float q0 = float(qp[lane]) * a.scale, q1 = float(qp[32 + lane]) * a.scale;
-  float q2 = float(qp[64 + lane]) * a.scale, q3 = float(qp[96 + lane]) * a.scale;
+  const float4 qv = float4(((const device bfloat4*)(q_in + (ulong(row) * a.num_heads + head) * D))[lane]) * a.scale;
 
   const ulong slot_base = ulong(a.slot) * a.ring_size;
   const ulong kv_stride = ulong(a.num_kv_heads) * D;
   const ulong kh_off = ulong(kv_head) * D;
 
   float m_val = -INFINITY, l_val = 0.0f;
-  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  float4 av = float4(0.0f);
   for (uint t = a.lo_pos + uint(sg); t < a.hi_pos; t += 4u) {
-    uint rpos = t % a.ring_size;
-    const device bfloat* kp = k_ring + (slot_base + rpos) * kv_stride + kh_off;
-    float s = simd_sum(fma(q0, float(kp[lane]), fma(q1, float(kp[32 + lane]),
-                       fma(q2, float(kp[64 + lane]), q3 * float(kp[96 + lane])))));
+    const ulong kv_i = (slot_base + (t % a.ring_size)) * kv_stride + kh_off;
+    float4 kv = float4(((const device bfloat4*)(k_ring + kv_i))[lane]);
+    float s = simd_sum(fma(qv.x, kv.x, fma(qv.y, kv.y, fma(qv.z, kv.z, qv.w * kv.w))));
     float nm = max(m_val, s);
     float al = (m_val == -INFINITY) ? 0.0f : exp(m_val - nm);
     float pr = exp(s - nm);
     l_val = fma(l_val, al, pr);
     m_val = nm;
-    const device bfloat* vp = v_ring + (slot_base + rpos) * kv_stride + kh_off;
-    a0 = fma(a0, al, pr * float(vp[lane]));
-    a1 = fma(a1, al, pr * float(vp[32 + lane]));
-    a2 = fma(a2, al, pr * float(vp[64 + lane]));
-    a3 = fma(a3, al, pr * float(vp[96 + lane]));
+    float4 vv = float4(((const device bfloat4*)(v_ring + kv_i))[lane]);
+    av = fma(av, float4(al), float4(pr) * vv);
   }
 
-  threadgroup float tg_m[4], tg_l[4], tg_a[4][D];
+  threadgroup float tg_m[4], tg_l[4];
+  threadgroup float4 tg_a[4][32];
   if (lane == 0) { tg_m[sg] = m_val; tg_l[sg] = l_val; }
-  tg_a[sg][lane] = a0; tg_a[sg][32 + lane] = a1; tg_a[sg][64 + lane] = a2; tg_a[sg][96 + lane] = a3;
+  tg_a[sg][lane] = av;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (sg != 0) return;
 
   float gm = max(max(tg_m[0], tg_m[1]), max(tg_m[2], tg_m[3]));
-  float gl = 0.0f, o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+  float gl = 0.0f;
+  float4 ov = float4(0.0f);
   for (uint s = 0; s < 4; ++s) {
     float w = (tg_l[s] > 0.0f) ? exp(tg_m[s] - gm) : 0.0f;
     gl += tg_l[s] * w;
-    o0 = fma(tg_a[s][lane], w, o0);
-    o1 = fma(tg_a[s][32 + lane], w, o1);
-    o2 = fma(tg_a[s][64 + lane], w, o2);
-    o3 = fma(tg_a[s][96 + lane], w, o3);
+    ov = fma(tg_a[s][lane], float4(w), ov);
   }
   float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
-  device bfloat* dst = out + (ulong(row) * a.num_heads + head) * D;
-  dst[lane] = bfloat(o0 * inv_l);
-  dst[32 + lane] = bfloat(o1 * inv_l);
-  dst[64 + lane] = bfloat(o2 * inv_l);
-  dst[96 + lane] = bfloat(o3 * inv_l);
+  ((device bfloat4*)(out + (ulong(row) * a.num_heads + head) * D))[lane] = bfloat4(ov * inv_l);
 }
 
 kernel void ergo_dspark_swiglu(const device bfloat* gate [[buffer(0)]], const device bfloat* up [[buffer(1)]],
@@ -289,14 +288,14 @@ kernel void ergo_dspark_markov_reduce(const device float* part_val [[buffer(0)]]
   }
 }
 
-// Merge 2-Mac Markov argmax pairs after in-CB SharedEvent sync and store seq[step + 1].
-kernel void ergo_dspark_markov_pair_pick(const device uint* mine [[buffer(0)]], const device uint* peer [[buffer(1)]],
+// Merge 2-Mac Markov argmax pairs after async SharedEvent wait (atomic peer read) and store seq[step + 1].
+kernel void ergo_dspark_markov_pair_pick(const device uint* mine [[buffer(0)]], device atomic_uint* peer [[buffer(1)]],
                                          device uint* seq [[buffer(2)]], constant uint& step [[buffer(3)]],
                                          uint tid [[thread_position_in_grid]]) {
   if (tid != 0u) return;
   float vm = as_type<float>(mine[0]);
   uint am = mine[1];
-  float vp = as_type<float>(peer[0]);
-  uint ap = peer[1];
+  float vp = as_type<float>(atomic_load_explicit(&peer[0], memory_order_relaxed));
+  uint ap = atomic_load_explicit(&peer[1], memory_order_relaxed);
   seq[step + 1u] = (vp > vm || (vp == vm && ap < am)) ? ap : am;
 }

@@ -1,9 +1,6 @@
 // Amazon-FMR/Ergo core Metal kernels: embed, QK-norm+RoPE, sliding/global GQA, BF16 linear, spherical RDMA residual.
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
-#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
-#endif
 using namespace metal;
 
 inline float ergo_fma4(float4 a, float4 b, float acc) {
@@ -219,58 +216,64 @@ struct ErgoLinearArgs {
   uint rows, k, n, out_f32;
 };
 
-// BF16 linear y[rows, n] = x[rows, k] @ W[n, k]^T for rows <= 8; reads each weight row once across all rows.
+// BF16 linear y[rows, n] = x[rows, k] @ W[n, k]^T for rows <= 8; 128-bit 2xbfloat4 loads + adaptive simdgroup count.
 kernel void ergo_bf16_linear(const device bfloat* x [[buffer(0)]], const device bfloat* w [[buffer(1)]],
                              device uchar* y [[buffer(2)]], constant ErgoLinearArgs& a [[buffer(3)]],
-                             uint2 gid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
-                             ushort lane [[thread_index_in_simdgroup]]) {
-  const uint col = gid.x * 4u + uint(sg);
-  const uint rows = a.rows;
+                             uint2 gid [[threadgroup_position_in_grid]], uint2 tpg [[threads_per_threadgroup]],
+                             ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+  const uint col = gid.x * (tpg.x >> 5) + uint(sg), rows = a.rows;
   if (col >= a.n || rows == 0u) return;
-  const device bfloat4* wp = (const device bfloat4*)(w + ulong(col) * a.k);
-  const device bfloat4* x4 = (const device bfloat4*)x;
-  const uint k4 = a.k >> 2;
-  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-  float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+  const device bfloat4 *wp = (const device bfloat4*)(w + ulong(col) * a.k), *x4 = (const device bfloat4*)x;
+  const uint k4 = a.k >> 2, k8 = a.k >> 3;
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
   const ulong s1 = (rows > 1u) ? ulong(k4) : 0ul, s2 = (rows > 2u) ? ulong(2u * k4) : 0ul;
   const ulong s3 = (rows > 3u) ? ulong(3u * k4) : 0ul, s4 = (rows > 4u) ? ulong(4u * k4) : 0ul;
   const ulong s5 = (rows > 5u) ? ulong(5u * k4) : 0ul, s6 = (rows > 6u) ? ulong(6u * k4) : 0ul;
   const ulong s7 = (rows > 7u) ? ulong(7u * k4) : 0ul;
-  if (rows == 1u) {
-    for (uint i = lane; i < k4; i += 32u) a0 = ergo_fma4(float4(x4[i]), float4(wp[i]), a0);
-  } else if (rows <= 4u) {
-    for (uint i = lane; i < k4; i += 32u) {
-      float4 wv = float4(wp[i]);
-      a0 = ergo_fma4(float4(x4[i]), wv, a0);
-      a1 = ergo_fma4(float4(x4[s1 + i]), wv, a1);
-      if (rows > 2u) a2 = ergo_fma4(float4(x4[s2 + i]), wv, a2);
-      if (rows > 3u) a3 = ergo_fma4(float4(x4[s3 + i]), wv, a3);
+  if ((a.k & 7u) == 0u) {
+    if (rows == 1u) {
+      for (uint j = lane; j < k8; j += 32u) {
+        uint i = j << 1;
+        a0 = ergo_fma4(float4(x4[i]), float4(wp[i]), ergo_fma4(float4(x4[i + 1u]), float4(wp[i + 1u]), a0));
+      }
+    } else if (rows <= 4u) {
+      for (uint j = lane; j < k8; j += 32u) {
+        uint i = j << 1; float4 w0 = float4(wp[i]), w1 = float4(wp[i + 1u]);
+        a0 = ergo_fma4(float4(x4[i]), w0, ergo_fma4(float4(x4[i + 1u]), w1, a0));
+        a1 = ergo_fma4(float4(x4[s1 + i]), w0, ergo_fma4(float4(x4[s1 + i + 1u]), w1, a1));
+        if (rows > 2u) a2 = ergo_fma4(float4(x4[s2 + i]), w0, ergo_fma4(float4(x4[s2 + i + 1u]), w1, a2));
+        if (rows > 3u) a3 = ergo_fma4(float4(x4[s3 + i]), w0, ergo_fma4(float4(x4[s3 + i + 1u]), w1, a3));
+      }
+    } else {
+      for (uint j = lane; j < k8; j += 32u) {
+        uint i = j << 1; float4 w0 = float4(wp[i]), w1 = float4(wp[i + 1u]);
+        a0 = ergo_fma4(float4(x4[i]), w0, ergo_fma4(float4(x4[i + 1u]), w1, a0));
+        a1 = ergo_fma4(float4(x4[s1 + i]), w0, ergo_fma4(float4(x4[s1 + i + 1u]), w1, a1));
+        a2 = ergo_fma4(float4(x4[s2 + i]), w0, ergo_fma4(float4(x4[s2 + i + 1u]), w1, a2));
+        a3 = ergo_fma4(float4(x4[s3 + i]), w0, ergo_fma4(float4(x4[s3 + i + 1u]), w1, a3));
+        a4 = ergo_fma4(float4(x4[s4 + i]), w0, ergo_fma4(float4(x4[s4 + i + 1u]), w1, a4));
+        if (rows > 5u) a5 = ergo_fma4(float4(x4[s5 + i]), w0, ergo_fma4(float4(x4[s5 + i + 1u]), w1, a5));
+        if (rows > 6u) a6 = ergo_fma4(float4(x4[s6 + i]), w0, ergo_fma4(float4(x4[s6 + i + 1u]), w1, a6));
+        if (rows > 7u) a7 = ergo_fma4(float4(x4[s7 + i]), w0, ergo_fma4(float4(x4[s7 + i + 1u]), w1, a7));
+      }
     }
   } else {
     for (uint i = lane; i < k4; i += 32u) {
       float4 wv = float4(wp[i]);
       a0 = ergo_fma4(float4(x4[i]), wv, a0);
-      a1 = ergo_fma4(float4(x4[s1 + i]), wv, a1);
-      a2 = ergo_fma4(float4(x4[s2 + i]), wv, a2);
-      a3 = ergo_fma4(float4(x4[s3 + i]), wv, a3);
-      a4 = ergo_fma4(float4(x4[s4 + i]), wv, a4);
-      if (rows > 5u) a5 = ergo_fma4(float4(x4[s5 + i]), wv, a5);
-      if (rows > 6u) a6 = ergo_fma4(float4(x4[s6 + i]), wv, a6);
+      if (rows > 1u) a1 = ergo_fma4(float4(x4[s1 + i]), wv, a1); if (rows > 2u) a2 = ergo_fma4(float4(x4[s2 + i]), wv, a2);
+      if (rows > 3u) a3 = ergo_fma4(float4(x4[s3 + i]), wv, a3); if (rows > 4u) a4 = ergo_fma4(float4(x4[s4 + i]), wv, a4);
+      if (rows > 5u) a5 = ergo_fma4(float4(x4[s5 + i]), wv, a5); if (rows > 6u) a6 = ergo_fma4(float4(x4[s6 + i]), wv, a6);
       if (rows > 7u) a7 = ergo_fma4(float4(x4[s7 + i]), wv, a7);
     }
   }
   auto store = [&](uint r, float v) {
     float s = simd_sum(v);
-    if (lane == 0) {
-      ulong idx = ulong(r) * a.n + col;
-      if (a.out_f32 != 0) ((device float*)y)[idx] = s;
-      else ((device bfloat*)y)[idx] = bfloat(s);
-    }
+    if (lane == 0) { ulong idx = ulong(r) * a.n + col; if (a.out_f32 != 0) ((device float*)y)[idx] = s; else ((device bfloat*)y)[idx] = bfloat(s); }
   };
   store(0u, a0);
   if (rows > 1u) store(1u, a1); if (rows > 2u) store(2u, a2); if (rows > 3u) store(3u, a3);
-  if (rows > 4u) store(4u, a4); if (rows > 5u) store(5u, a5); if (rows > 6u) store(6u, a6);
-  if (rows > 7u) store(7u, a7);
+  if (rows > 4u) store(4u, a4); if (rows > 5u) store(5u, a5); if (rows > 6u) store(6u, a6); if (rows > 7u) store(7u, a7);
 }
 
 // Vectorized 32x32 BF16 GEMM for prefill (rows > 8) using bfloat4 loads and simdgroup_multiply_accumulate.
@@ -340,32 +343,13 @@ kernel void ergo_bf16_gemm(const device bfloat* x [[buffer(0)]], const device bf
   }
 }
 
-#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)
-// Metal 4 NA 64x128 BF16 GEMM for prefill (rows > 8); supports both BF16 and FP32 outputs.
-[[kernel, max_total_threads_per_threadgroup(128)]]
-void ergo_bf16_gemm_m4(device bfloat* x [[buffer(0)]], device bfloat* w [[buffer(1)]],
-                       device uchar* y [[buffer(2)]], constant ErgoLinearArgs& a [[buffer(3)]],
-                       uint2 gid [[threadgroup_position_in_grid]]) {
-  using namespace mpp::tensor_ops;
-  const int r0 = int(gid.y) * 64, c0 = int(gid.x) * 128;
-  if (uint(r0) >= a.rows || uint(c0) >= a.n) return;
-  auto A = tensor<device bfloat, dextents<int, 2>, tensor_inline>(x, dextents<int, 2>(int(a.k), int(a.rows)));
-  auto B = tensor<device bfloat, dextents<int, 2>, tensor_inline>(w, dextents<int, 2>(int(a.k), int(a.n)));
-  constexpr auto desc = matmul2d_descriptor(64, 128, dynamic_length_v<int>, false, true, false);
-  matmul2d<desc, execution_simdgroups<4>> op;
-  auto sA = A.slice(0, r0);
-  auto sB = B.slice(0, c0);
-  if (a.out_f32 != 0u) {
-    auto C = tensor<device float, dextents<int, 2>, tensor_inline>(reinterpret_cast<device float*>(y), dextents<int, 2>(int(a.n), int(a.rows)));
-    auto sC = C.slice(c0, r0);
-    op.run(sA, sB, sC);
-  } else {
-    auto C = tensor<device bfloat, dextents<int, 2>, tensor_inline>(reinterpret_cast<device bfloat*>(y), dextents<int, 2>(int(a.n), int(a.rows)));
-    auto sC = C.slice(c0, r0);
-    op.run(sA, sB, sC);
-  }
+inline float4 ergo_load_peer4(device atomic_uint* peer, ulong at4) {
+  const ulong b = at4 << 2;
+  return float4(as_type<float>(atomic_load_explicit(&peer[b], memory_order_relaxed)),
+                as_type<float>(atomic_load_explicit(&peer[b + 1u], memory_order_relaxed)),
+                as_type<float>(atomic_load_explicit(&peer[b + 2u], memory_order_relaxed)),
+                as_type<float>(atomic_load_explicit(&peer[b + 3u], memory_order_relaxed)));
 }
-#endif
 
 struct ErgoResidualArgs {
   uint rows, hidden, has_shared, has_next_norm;
@@ -438,24 +422,20 @@ kernel void ergo_residual_norm_single(const device float* branch_f32 [[buffer(0)
   }
 }
 
-// Fused 2-Mac 1024-thread float4 single-pass RDMA sum + optional RMSNorm + spherical residual + next norm.
-kernel void ergo_pair_residual_norm(const device float* mine [[buffer(0)]], const device float* peer [[buffer(1)]],
-                                    const device float* shared_scale [[buffer(2)]],
-                                    const device float* post_w [[buffer(3)]],
-                                    const device float* res_scale [[buffer(4)]],
-                                    const device float* next_w [[buffer(5)]],
+// Fused 2-Mac 1024-thread atomic-coherent peer read + optional shared RMSNorm + spherical residual + next norm.
+kernel void ergo_pair_residual_norm(const device float* mine [[buffer(0)]], device atomic_uint* peer [[buffer(1)]],
+                                    const device float* shared_scale [[buffer(2)]], const device float* post_w [[buffer(3)]],
+                                    const device float* res_scale [[buffer(4)]], const device float* next_w [[buffer(5)]],
                                     device float* residual [[buffer(6)]], device bfloat* next_in [[buffer(7)]],
-                                    constant ErgoResidualArgs& a [[buffer(8)]],
-                                    uint2 gid [[threadgroup_position_in_grid]],
-                                    ushort tid [[thread_index_in_threadgroup]],
-                                    ushort sg [[simdgroup_index_in_threadgroup]],
+                                    constant ErgoResidualArgs& a [[buffer(8)]], uint2 gid [[threadgroup_position_in_grid]],
+                                    ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
                                     ushort lane [[thread_index_in_simdgroup]]) {
   const uint row = gid.y;
   if (row >= a.rows) return;
   const uint H = a.hidden, h4 = H >> 2;
   const ulong off4 = (ulong(row) * H) >> 2, sh4 = (ulong(a.rows) * H) >> 2;
   threadgroup float sh[32];
-  const device float4 *m4 = (const device float4*)mine, *p4 = (const device float4*)peer;
+  const device float4* m4 = (const device float4*)mine;
   const device float4 *ss4 = (const device float4*)shared_scale, *pw4 = (const device float4*)post_w;
   const device float4 *rs4 = (const device float4*)res_scale, *nw4 = (const device float4*)next_w;
   device float4* res4 = (device float4*)residual;
@@ -467,10 +447,10 @@ kernel void ergo_pair_residual_norm(const device float* mine [[buffer(0)]], cons
     uint i = tid + j * 1024u;
     if (i < h4) {
       ulong at = off4 + i;
-      float4 mv = m4[at], pv = p4[at];
+      float4 mv = m4[at], pv = ergo_load_peer4(peer, at);
       bv[j] = float4(bfloat4(a.rank == 0 ? (mv + pv) : (pv + mv)));
       if (a.has_shared != 0) {
-        float4 smv = m4[sh4 + at], spv = p4[sh4 + at];
+        float4 smv = m4[sh4 + at], spv = ergo_load_peer4(peer, sh4 + at);
         sv[j] = float4(bfloat4(a.rank == 0 ? (smv + spv) : (spv + smv)));
         sq_s = ergo_fma4(sv[j], sv[j], sq_s);
       }
@@ -575,14 +555,14 @@ kernel void ergo_pair_argmax(const device float* logits [[buffer(0)]], constant 
   if (lane == 0) { out[2 * r] = as_type<uint>(best); out[2 * r + 1] = at; }
 }
 
-// Merge local and peer shard argmax pairs after in-CB SharedEvent sync; lower global id wins ties.
-kernel void ergo_pair_pick(const device uint* mine [[buffer(0)]], const device uint* peer [[buffer(1)]],
+// Merge local and peer shard argmax pairs after async SharedEvent wait (atomic peer read); lower global id wins ties.
+kernel void ergo_pair_pick(const device uint* mine [[buffer(0)]], device atomic_uint* peer [[buffer(1)]],
                            constant uint& rows [[buffer(2)]], device uint* picks [[buffer(3)]],
                            uint tid [[thread_position_in_grid]]) {
   if (tid >= rows) return;
   float vm = as_type<float>(mine[2u * tid]);
   uint am = mine[2u * tid + 1u];
-  float vp = as_type<float>(peer[2u * tid]);
-  uint ap = peer[2u * tid + 1u];
+  float vp = as_type<float>(atomic_load_explicit(&peer[2u * tid], memory_order_relaxed));
+  uint ap = atomic_load_explicit(&peer[2u * tid + 1u], memory_order_relaxed);
   picks[tid] = (vp > vm || (vp == vm && ap < am)) ? ap : am;
 }

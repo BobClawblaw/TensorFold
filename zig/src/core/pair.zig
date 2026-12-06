@@ -110,6 +110,10 @@ pub const Pair = struct {
     /// Beats this Mac sent; and how long a beating peer may stay silent (tests shorten it).
     beats: u64 = 0,
     silent_ms: u64 = peer_silent_ms,
+    /// Optional Metal SharedEvent pair for async pipelined seams (MTL4 queue signal/wait without GPU busy-spin).
+    posted: ?mtl.SharedEvent = null,
+    landed: ?mtl.SharedEvent = null,
+    use_events: std.atomic.Value(bool) = .init(false),
 
     /// Connect to the peer named in `settings_path` (speed-up mode's file), exchanges up to `bytes`, and start sending.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, settings_path: []const u8, bytes: usize) !*Pair {
@@ -147,12 +151,26 @@ pub const Pair = struct {
         return p;
     }
 
+    /// Enable async MTLSharedEvent pipelining on `service()` before starting any exchanges.
+    pub fn enableEventSeam(p: *Pair, device: mtl.Device) !void {
+        const posted = try device.sharedEvent();
+        errdefer posted.deinit();
+        const landed = try device.sharedEvent();
+        errdefer landed.deinit();
+        p.posted = posted;
+        p.landed = landed;
+        p.use_events.store(true, .release);
+    }
+
     /// Rank 0 tells rank 1 it is done (its `next` returns null); then the sending thread and the link close.
     pub fn deinit(p: *Pair) void {
         if (p.rank == 0 and !p.failed.load(.acquire)) p.send(0, &.{}) catch {};
         p.rd.flush() catch {};
         p.stop.store(true, .release);
+        if (p.landed) |ev| ev.set(std.math.maxInt(u64));
         if (p.thread) |t| t.join();
+        if (p.posted) |ev| ev.deinit();
+        if (p.landed) |ev| ev.deinit();
         p.ep.deinit();
         if (p.benchmark_allocator) |a| if (p.benchmark_group) |b| a.free(b);
     }
@@ -200,48 +218,55 @@ pub const Pair = struct {
         cb.wait();
     }
 
-    /// Commit producer CB, spin-wait completion and RDMA flag (zero SharedEvent), open consumer CB.
-    pub fn beginExchange(p: *Pair, q: mtl.Queue, cb: *mtl.CommandBuffer, bytes: usize) !Exchange {
-        raise();
-        cb.commit();
-        spinWait(cb.*, 50);
-        if (cb.failure()) |msg| {
-            std.log.err("pair rank {d}: GPU failure before exchange {d}: {s}", .{ p.rank, p.x + 1, msg });
-            return error.GpuFailure;
-        }
-        p.x += 1;
+    /// Async pipelined seam: signal `posted=x` on producer CB, commit, open consumer CB waiting on `landed=x`.
+    pub fn asyncExchange(p: *Pair, q: mtl.Queue, cb: *mtl.CommandBuffer, bytes: usize) Exchange {
+        const x = p.queue(bytes);
         const x64 = p.x;
-        const x: u32 = @truncate(x64);
-        const flag_off = p.l.flags() + FLAG;
-        p.ep.writeSignalFrom(p.peer, p.l.send(x64), p.l.recv(x64), bytes, flag_off, x64) catch |err| {
-            std.log.err("pair rank {d}: exchange {d} failed: {s}", .{ p.rank, x64, @errorName(err) });
-            failure.note(p, err);
-            return err;
-        };
-        const flag_ptr = p.word64(flag_off);
-        const t0 = platform.c.mach_absolute_time();
-        const limit = 50 * ticks_per_ms;
-        var spins: usize = 0;
-        while (@atomicLoad(u64, flag_ptr, .acquire) < x64) {
-            spins += 1;
-            if ((spins & 255) == 0) {
-                try failure.checkFailed(p);
-                if (p.stop.load(.acquire)) return error.PairStopped;
-                if (platform.c.mach_absolute_time() -% t0 >= limit) {
-                    try p.reach(flag_off, x64, .deadline);
-                    break;
-                }
-            }
-            std.atomic.spinLoopHint();
-        }
+        cb.signal(p.posted.?, x64);
+        cb.commit();
         cb.* = q.commandBuffer();
+        cb.waitFor(p.landed.?, x64);
         return .{
             .x = x,
             .wbuf = p.wbuf,
             .send_off = p.l.send(x64),
             .recv_off = p.l.recv(x64),
             .sync_off = p.l.sync(),
-            .flag_off = flag_off,
+            .flag_off = p.l.flags() + FLAG,
+            .rank = p.rank,
+        };
+    }
+
+    /// Final async exchange (no follow-up GPU CB): signal `posted=x`, commit, and spin-wait `landed>=x` on host.
+    pub fn finishExchange(p: *Pair, cb: mtl.CommandBuffer, bytes: usize) !Exchange {
+        raise();
+        const x = p.queue(bytes);
+        const x64 = p.x;
+        cb.signal(p.posted.?, x64);
+        cb.commit();
+        const ev = p.landed.?;
+        const t0 = platform.c.mach_absolute_time();
+        var spins: usize = 0;
+        while (ev.value() < x64) {
+            spins += 1;
+            if ((spins & 255) == 0) {
+                try failure.checkFailed(p);
+                if (p.stop.load(.acquire)) return error.PairStopped;
+                if (platform.c.mach_absolute_time() -% t0 > cmd_ack_ms * ticks_per_ms) {
+                    failure.note(p, error.PairPeerSilent);
+                    return error.PairPeerSilent;
+                }
+            }
+            std.atomic.spinLoopHint();
+        }
+        try failure.checkFailed(p);
+        return .{
+            .x = x,
+            .wbuf = p.wbuf,
+            .send_off = p.l.send(x64),
+            .recv_off = p.l.recv(x64),
+            .sync_off = p.l.sync(),
+            .flag_off = p.l.flags() + FLAG,
             .rank = p.rank,
         };
     }
@@ -368,15 +393,21 @@ pub const Pair = struct {
     fn service(p: *Pair) void {
         raise();
         var next_x: u32 = 1;
+        var next_ev: u64 = 1;
+        var armed: u64 = 0;
         var idle: usize = 0;
         var beat_at: u64 = 0;
         var probe_at: u64 = 0;
         while (!p.stop.load(.acquire)) {
             const now = platform.c.mach_absolute_time();
+            const use_ev = p.use_events.load(.acquire);
             if (now -% probe_at >= 24_000) {
                 probe_at = now;
-                if (failure.poll(p, p.word64(p.l.flags() + FLAG), next_x -% 1)) |err|
+                const done_x: u32 = if (use_ev) @truncate(next_ev - 1) else next_x -% 1;
+                if (failure.poll(p, p.word64(p.l.flags() + FLAG), done_x)) |err| {
                     std.log.err("pair rank {d}: peer lost: {s}", .{ p.rank, @errorName(err) });
+                    if (p.landed) |ev| ev.set(std.math.maxInt(u64));
+                }
             }
             if (!p.failed.load(.acquire) and (beat_at == 0 or now -% beat_at > beat_ms * ticks_per_ms)) {
                 beat_at = now;
@@ -384,7 +415,59 @@ pub const Pair = struct {
                 p.rd.signal(p.peer, p.l.flags() + BEAT, p.beats) catch |err| {
                     std.log.err("pair rank {d}: beat {d} failed: {s}", .{ p.rank, p.beats, @errorName(err) });
                     failure.note(p, err);
+                    if (p.landed) |ev| ev.set(std.math.maxInt(u64));
                 };
+            }
+            if (use_ev) {
+                const ev_posted = p.posted.?;
+                const ev_landed = p.landed.?;
+                if (p.failed.load(.acquire)) {
+                    ev_landed.set(std.math.maxInt(u64));
+                    return;
+                }
+                const q_now = p.queued.load(.acquire);
+                const p_now = ev_posted.value();
+                if (p_now < next_ev or !reached(q_now, @truncate(next_ev))) {
+                    if (reached(q_now, @truncate(next_ev))) {
+                        if (armed == 0) armed = now;
+                        if (now -% armed > 15_000 * ticks_per_ms) {
+                            std.log.err("pair rank {d}: GPU stalled before seam {d} (posted={d} queued={d} flag={d})", .{ p.rank, next_ev, p_now, q_now, @atomicLoad(u64, p.word64(p.l.flags() + FLAG), .acquire) });
+                            failure.note(p, error.PairPeerSilent);
+                            ev_landed.set(std.math.maxInt(u64));
+                            return;
+                        }
+                        std.atomic.spinLoopHint();
+                        continue;
+                    }
+                    armed = 0;
+                    idle += 1;
+                    if (idle > 1_000_000) {
+                        const ts: platform.c.timespec = .{ .sec = 0, .nsec = 20_000 };
+                        _ = platform.c.nanosleep(&ts, null);
+                    } else std.atomic.spinLoopHint();
+                    continue;
+                }
+                armed = 0;
+                idle = 0;
+                p.ep.writeSignalFrom(p.peer, p.l.send(next_ev), p.l.recv(next_ev), p.bytes[next_ev % JOBS], p.l.flags() + FLAG, next_ev) catch |err| {
+                    std.log.err("pair rank {d}: event exchange {d} failed: {s}", .{ p.rank, next_ev, @errorName(err) });
+                    failure.note(p, err);
+                    ev_landed.set(std.math.maxInt(u64));
+                    return;
+                };
+                const flag_ptr = p.word64(p.l.flags() + FLAG);
+                const t1 = platform.c.mach_absolute_time();
+                while (@atomicLoad(u64, flag_ptr, .acquire) < next_ev) {
+                    if (p.stop.load(.acquire) or p.failed.load(.acquire) or platform.c.mach_absolute_time() -% t1 > cmd_ack_ms * ticks_per_ms) {
+                        if (!p.stop.load(.acquire)) failure.note(p, error.PairPeerSilent);
+                        ev_landed.set(std.math.maxInt(u64));
+                        return;
+                    }
+                    std.atomic.spinLoopHint();
+                }
+                ev_landed.set(next_ev);
+                next_ev += 1;
+                continue;
             }
             const posted = @atomicLoad(u32, p.word32(p.l.sync()), .acquire);
             if (!reached(posted, next_x) or !reached(p.queued.load(.acquire), next_x)) {

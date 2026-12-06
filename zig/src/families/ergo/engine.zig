@@ -59,11 +59,16 @@ pub const Engine = struct {
         const device = try mtl.Device.init();
         errdefer device.deinit();
 
-        // Paired mode exchanges up to [2, prompt_rows, 8192] FP32 partials per MoE layer (~4 MiB for 64 rows).
-        const pair: ?*pr.Pair = if (speed_up) |sp|
-            try pr.Pair.init(gpa, io, device, sp, 2 * @as(usize, gpu.prompt_rows) * 8192 * 4)
-        else
-            null;
+        // Paired mode exchanges up to [2, prompt_rows, 8192] FP32 partials per MoE layer via async MTL4 SharedEvents.
+        const pair: ?*pr.Pair = if (speed_up) |sp| blk: {
+            const p = try pr.Pair.init(gpa, io, device, sp, 2 * @as(usize, gpu.prompt_rows) * 8192 * 4);
+            errdefer {
+                p.deinit();
+                gpa.destroy(p);
+            }
+            try p.enableEventSeam(device);
+            break :blk p;
+        } else null;
         errdefer if (pair) |p| {
             p.deinit();
             gpa.destroy(p);
