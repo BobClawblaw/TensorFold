@@ -71,6 +71,7 @@ pub const Kernels = struct {
     flash_attn: mtl.Pipeline,
     bf16_linear: mtl.Pipeline,
     bf16_gemm: mtl.Pipeline,
+    bf16_gemm_m4: ?mtl.Pipeline,
     residual_single: mtl.Pipeline,
     residual_pair: mtl.Pipeline,
     f32_to_bf16: mtl.Pipeline,
@@ -108,6 +109,8 @@ pub const Kernels = struct {
         errdefer bf16_linear.deinit();
         const bf16_gemm = try mtl.Pipeline.init(device, core_lib, "ergo_bf16_gemm", false);
         errdefer bf16_gemm.deinit();
+        const bf16_gemm_m4 = mtl.Pipeline.init(device, core_lib, "ergo_bf16_gemm_m4", false) catch null;
+        errdefer if (bf16_gemm_m4) |p| p.deinit();
         const residual_single = try mtl.Pipeline.init(device, core_lib, "ergo_residual_norm_single", false);
         errdefer residual_single.deinit();
         const residual_pair = try mtl.Pipeline.init(device, core_lib, "ergo_pair_residual_norm", false);
@@ -153,6 +156,7 @@ pub const Kernels = struct {
             .flash_attn = flash_attn,
             .bf16_linear = bf16_linear,
             .bf16_gemm = bf16_gemm,
+            .bf16_gemm_m4 = bf16_gemm_m4,
             .residual_single = residual_single,
             .residual_pair = residual_pair,
             .f32_to_bf16 = f32_to_bf16,
@@ -180,6 +184,7 @@ pub const Kernels = struct {
         k.flash_attn.deinit();
         k.bf16_linear.deinit();
         k.bf16_gemm.deinit();
+        if (k.bf16_gemm_m4) |p| p.deinit();
         k.residual_single.deinit();
         k.residual_pair.deinit();
         k.f32_to_bf16.deinit();
@@ -200,13 +205,13 @@ pub const Kernels = struct {
         k.exl3_pipes.deinit();
     }
 
-    pub fn selectExl3Pipe(k: *const Kernels, fast10: bool, rows: u32) mtl.Pipeline {
+    pub fn selectExl3Pipe(k: *const Kernels, fast10: bool, rows: u32) struct { pipe: mtl.Pipeline, tg: usize } {
         if (fast10) {
-            if (rows <= 4) if (k.exl3_fast10_m4) |p| return p;
-            if (rows <= 8) if (k.exl3_fast10_m8) |p| return p;
-            if (k.exl3_fast10_prefill) |p| return p;
+            if (rows <= 4) if (k.exl3_fast10_m4) |p| return .{ .pipe = p, .tg = 256 };
+            if (rows <= 8) if (k.exl3_fast10_m8) |p| return .{ .pipe = p, .tg = 256 };
+            if (k.exl3_fast10_prefill) |p| return .{ .pipe = p, .tg = 256 };
         }
-        return k.exl3_mul1_grouped;
+        return .{ .pipe = k.exl3_mul1_grouped, .tg = 128 };
     }
 
     pub fn bf16Linear(
@@ -225,6 +230,18 @@ pub const Kernels = struct {
     ) void {
         const args: LinearArgs = .{ .rows = rows, .k = in_k, .n = out_n, .out_f32 = @intFromBool(out_f32) };
         if (rows > 8) {
+            if (k.bf16_gemm_m4) |p| {
+                const max_i32: u64 = std.math.maxInt(i32);
+                if (@as(u64, out_n) * @as(u64, in_k) <= max_i32 and @as(u64, rows) * @as(u64, out_n) <= max_i32 and @as(u64, rows) * @as(u64, in_k) <= max_i32) {
+                    e.setPipeline(p);
+                    e.setBuffer(x, x_off, 0);
+                    e.setBuffer(w, w_off, 1);
+                    e.setBuffer(y, y_off, 2);
+                    e.setValue(args, 3);
+                    e.dispatchGroups(.{ .width = (out_n + 127) / 128, .height = (rows + 63) / 64 }, .{ .width = 128 });
+                    return;
+                }
+            }
             e.setPipeline(k.bf16_gemm);
             e.setBuffer(x, x_off, 0);
             e.setBuffer(w, w_off, 1);

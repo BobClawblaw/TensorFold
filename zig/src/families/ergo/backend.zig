@@ -116,20 +116,20 @@ pub const Backend = struct {
         for (&prompt, 0..) |*t, i| t.* = @intCast(1000 + 7 * i);
         try fl.begin(e, 0, &prompt);
         const first_tok = (try fl.chunk(e, 0, 0, prompt.len, false, false)) orelse 1000;
-        var toks: [CAL_MAX]u32 = @splat(first_tok);
+        const vocab = @max(@as(u32, 1), e.m.c.vocab_size);
+        const seed_toks = [CAL_MAX]u32{ first_tok, 1423, 3817, 7919, 12451, 23107, 41203, 67891 };
+        var toks: [CAL_MAX]u32 = undefined;
+        for (&toks, seed_toks) |*dst, tok| dst.* = tok % vocab;
         var picks: [R]u32 = undefined;
-        // One warmup window before timing.
+        // Warmup window before timing so weights and pipelines are hot.
         try fl.window(e, &.{.{ .slot = 0, .tokens = toks[0..1] }}, &picks, false);
         try fl.keep(e, 0, 1);
         for (0..CAL_MAX) |w| {
-            var best: f64 = std.math.inf(f64);
-            for (0..2) |_| {
-                const t0 = std.Io.Clock.awake.now(io);
-                try fl.window(e, &.{.{ .slot = 0, .tokens = toks[0 .. w + 1] }}, &picks, false);
-                best = @min(best, ms(io, t0));
-                try fl.keep(e, 0, 1);
-            }
-            b.costs[w] = .{ .width = @intCast(w + 1), .ms = best };
+            const t0 = std.Io.Clock.awake.now(io);
+            try fl.window(e, &.{.{ .slot = 0, .tokens = toks[0 .. w + 1] }}, &picks, false);
+            b.costs[w] = .{ .width = @intCast(w + 1), .ms = ms(io, t0) };
+            try fl.keep(e, 0, 1);
+            std.log.info("ergo cal: width {d} = {d:.1} ms", .{ w + 1, b.costs[w].ms });
         }
         const depth = e.draftDepth();
         if (depth > 1) {

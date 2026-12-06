@@ -5,7 +5,7 @@ const exl3 = @import("../../core/exl3_projection.zig");
 const cfg = @import("config.zig");
 
 pub const max_rows: u32 = 16;
-pub const prompt_rows: u32 = 256;
+pub const prompt_rows: u32 = 512;
 pub const dspark_taps = [5]usize{ 1, 16, 31, 46, 61 };
 
 pub const KvCache = struct {

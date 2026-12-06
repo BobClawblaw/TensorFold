@@ -75,6 +75,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     h.back = try ergo.backend.Backend.init(gpa, e);
     errdefer h.back.deinit();
     try ergo.residency.hold(e, io, limit);
+    h.warm = ergo.residency.target(e);
     if (e.pair != null and e.rank() == 1) {
         h.follower = try std.Thread.spawn(.{ .stack_size = 16 << 20 }, followThread, .{h});
     }
@@ -114,7 +115,6 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         h.host.info_.prompt_cache = true;
     }
     errdefer if (h.cache) |*store| store.deinit();
-    h.warm = ergo.residency.target(e);
     h.host.keepalive_target = .{ .ctx = &h.warm, .tick = mtl.keepalive.Target.tick };
     try h.host.start();
     errdefer h.host.stop();

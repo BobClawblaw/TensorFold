@@ -356,7 +356,7 @@ fn loadExl3Group(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.Shard
         else
             .inst3;
         const halves: u16 = @intCast(t_loc.shape[2] / 8);
-        const strip_pair = halves == 10 and cb == .mul1 and (nt & 1) == 0;
+        const strip_pair = halves == 10 and cb == .mul1 and (nt & 1) == 0 and (k % 256) == 0;
         if (!strip_pair) all_fast10 = false;
 
         off = align64(off);

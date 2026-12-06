@@ -1,6 +1,9 @@
 // Amazon-FMR/Ergo core Metal kernels: embed, QK-norm+RoPE, sliding/global GQA, BF16 linear, spherical RDMA residual.
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
+#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#endif
 using namespace metal;
 
 inline float ergo_fma4(float4 a, float4 b, float acc) {
@@ -164,9 +167,8 @@ kernel void ergo_flash_attn(const device bfloat* q_in [[buffer(0)]], const devic
   const uint head = gid.x, row = gid.y;
   if (head >= a.num_heads || row >= a.rows) return;
   const uint kv_head = head / (a.num_heads / a.num_kv_heads);
-  const device bfloat* qp = q_in + (ulong(row) * a.num_heads + head) * D;
-  float q0 = float(qp[lane]) * a.scale, q1 = float(qp[32 + lane]) * a.scale;
-  float q2 = float(qp[64 + lane]) * a.scale, q3 = float(qp[96 + lane]) * a.scale;
+  const device bfloat4* qp = (const device bfloat4*)(q_in + (ulong(row) * a.num_heads + head) * D);
+  const float4 qv = float4(qp[lane]) * a.scale;
 
   const uint slot = slots[row];
   const uint total_seq = seq_lens[row];
@@ -176,46 +178,41 @@ kernel void ergo_flash_attn(const device bfloat* q_in [[buffer(0)]], const devic
   const ulong kh_off = ulong(kv_head) * D;
 
   float m_val = -INFINITY, l_val = 0.0f;
-  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  float4 av = float4(0.0f);
   uint t = uint(sg);
   if (t < sw_start) t += ((sw_start - t + 3u) & ~3u);
   for (; t < total_seq; t += 4u) {
     uint pos = (a.ring_size != 0) ? (t % a.ring_size) : t;
-    const device bfloat* kp = k_cache + (slot_base + pos) * kv_stride + kh_off;
-    float s = simd_sum(fma(q0, float(kp[lane]), fma(q1, float(kp[32 + lane]),
-                       fma(q2, float(kp[64 + lane]), q3 * float(kp[96 + lane])))));
+    const ulong kv_i = (slot_base + pos) * kv_stride + kh_off;
+    float4 kv = float4(((const device bfloat4*)(k_cache + kv_i))[lane]);
+    float s = simd_sum(ergo_fma4(qv, kv, 0.0f));
     float nm = max(m_val, s);
     float al = (m_val == -INFINITY) ? 0.0f : exp(m_val - nm);
     float pr = exp(s - nm);
     l_val = fma(l_val, al, pr);
     m_val = nm;
-    const device bfloat* vp = v_cache + (slot_base + pos) * kv_stride + kh_off;
-    a0 = fma(a0, al, pr * float(vp[lane]));
-    a1 = fma(a1, al, pr * float(vp[32 + lane]));
-    a2 = fma(a2, al, pr * float(vp[64 + lane]));
-    a3 = fma(a3, al, pr * float(vp[96 + lane]));
+    float4 vv = float4(((const device bfloat4*)(v_cache + kv_i))[lane]);
+    av = fma(av, float4(al), float4(pr) * vv);
   }
 
-  threadgroup float tg_m[4], tg_l[4], tg_a[4][D];
+  threadgroup float tg_m[4], tg_l[4];
+  threadgroup float4 tg_a[4][32];
   if (lane == 0) { tg_m[sg] = m_val; tg_l[sg] = l_val; }
-  tg_a[sg][lane] = a0; tg_a[sg][32 + lane] = a1; tg_a[sg][64 + lane] = a2; tg_a[sg][96 + lane] = a3;
+  tg_a[sg][lane] = av;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (sg != 0) return;
 
   float gm = max(max(tg_m[0], tg_m[1]), max(tg_m[2], tg_m[3]));
-  float gl = 0.0f, o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+  float gl = 0.0f;
+  float4 ov = float4(0.0f);
   for (uint s = 0; s < 4; ++s) {
     float w = (tg_l[s] > 0.0f) ? exp(tg_m[s] - gm) : 0.0f;
     gl += tg_l[s] * w;
-    o0 = fma(tg_a[s][lane], w, o0);
-    o1 = fma(tg_a[s][32 + lane], w, o1);
-    o2 = fma(tg_a[s][64 + lane], w, o2);
-    o3 = fma(tg_a[s][96 + lane], w, o3);
+    ov = fma(tg_a[s][lane], float4(w), ov);
   }
   float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
-  device bfloat* dst = out + (ulong(row) * a.num_heads + head) * D;
-  dst[lane] = bfloat(o0 * inv_l); dst[32 + lane] = bfloat(o1 * inv_l);
-  dst[64 + lane] = bfloat(o2 * inv_l); dst[96 + lane] = bfloat(o3 * inv_l);
+  device bfloat4* dst = (device bfloat4*)(out + (ulong(row) * a.num_heads + head) * D);
+  dst[lane] = bfloat4(ov * inv_l);
 }
 
 struct ErgoLinearArgs {
@@ -342,6 +339,33 @@ kernel void ergo_bf16_gemm(const device bfloat* x [[buffer(0)]], const device bf
     }
   }
 }
+
+#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)
+// Metal 4 NA 64x128 BF16 GEMM for prefill (rows > 8); supports both BF16 and FP32 outputs.
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void ergo_bf16_gemm_m4(device bfloat* x [[buffer(0)]], device bfloat* w [[buffer(1)]],
+                       device uchar* y [[buffer(2)]], constant ErgoLinearArgs& a [[buffer(3)]],
+                       uint2 gid [[threadgroup_position_in_grid]]) {
+  using namespace mpp::tensor_ops;
+  const int r0 = int(gid.y) * 64, c0 = int(gid.x) * 128;
+  if (uint(r0) >= a.rows || uint(c0) >= a.n) return;
+  auto A = tensor<device bfloat, dextents<int, 2>, tensor_inline>(x, dextents<int, 2>(int(a.k), int(a.rows)));
+  auto B = tensor<device bfloat, dextents<int, 2>, tensor_inline>(w, dextents<int, 2>(int(a.k), int(a.n)));
+  constexpr auto desc = matmul2d_descriptor(64, 128, dynamic_length_v<int>, false, true, false);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  auto sA = A.slice(0, r0);
+  auto sB = B.slice(0, c0);
+  if (a.out_f32 != 0u) {
+    auto C = tensor<device float, dextents<int, 2>, tensor_inline>(reinterpret_cast<device float*>(y), dextents<int, 2>(int(a.n), int(a.rows)));
+    auto sC = C.slice(c0, r0);
+    op.run(sA, sB, sC);
+  } else {
+    auto C = tensor<device bfloat, dextents<int, 2>, tensor_inline>(reinterpret_cast<device bfloat*>(y), dextents<int, 2>(int(a.n), int(a.rows)));
+    auto sC = C.slice(c0, r0);
+    op.run(sA, sB, sC);
+  }
+}
+#endif
 
 struct ErgoResidualArgs {
   uint rows, hidden, has_shared, has_next_norm;
