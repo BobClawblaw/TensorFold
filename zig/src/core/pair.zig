@@ -223,7 +223,7 @@ pub const Pair = struct {
         const x = p.queue(bytes);
         const x64 = p.x;
         cb.signal(p.posted.?, x64);
-        cb.commit();
+        cb.commitBare();
         cb.* = q.commandBuffer();
         cb.waitFor(p.landed.?, x64);
         return .{

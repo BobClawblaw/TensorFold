@@ -58,16 +58,8 @@ pub fn keep(e: *Engine, i: u32, kept: u32, absorb: bool) !void {
     try e.keep(i, kept, absorb);
 }
 
+/// DSpark runs unsharded on Rank 0 only: never replicate `.draft` over TB5 RDMA to Rank 1.
 pub fn draft(e: *Engine, reqs: []const eng.Draft) !void {
-    if (e.pair != null) {
-        e.words.clearRetainingCapacity();
-        try put(e, &.{@intCast(reqs.len)});
-        for (reqs) |q| {
-            try put(e, &.{ q.slot, @intFromBool(q.prompt), q.depth, q.absorb_rows, @intCast(q.follow.len) });
-            try put(e, q.follow);
-        }
-        try send(e, .draft);
-    }
     try e.draft(reqs);
 }
 

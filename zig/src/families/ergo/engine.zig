@@ -31,6 +31,7 @@ pub const Slot = struct {
     kept_early: u32 = 0,
     win_row: u32 = 0,
     held: [max_depth]u32 = @splat(0),
+    held_conf: [max_depth]f32 = @splat(0.5),
     held_len: u32 = 0,
     prompt: std.ArrayList(u32) = .empty,
 };
@@ -64,7 +65,7 @@ pub const Engine = struct {
         const device = try mtl.Device.init();
         errdefer device.deinit();
 
-        // Paired mode exchanges up to [2, prompt_rows, 8192] FP32 partials per MoE layer via async MTL4 SharedEvents.
+        // Paired mode exchanges [2, prompt_rows, 8192] BF16 partials or [max_rows, vlen] FP32 logits via events.
         const pair: ?*pr.Pair = if (speed_up) |sp| blk: {
             const p = try pr.Pair.init(gpa, io, device, sp, 2 * @as(usize, gpu.prompt_rows) * 8192 * 4);
             errdefer {
@@ -82,8 +83,9 @@ pub const Engine = struct {
         var m = try mdl.Model.load(gpa, io, device, dir, pair, context, n_slots);
         errdefer m.deinit();
 
-        const dspark: ?*dsp.Drafter = if (drafter_dir) |dd|
-            try dsp.Drafter.load(gpa, io, device, dd, n_slots, context, m.world, m.rank)
+        // DSpark runs unsharded in Q4/64 on Rank 0 only (zero RDMA seams and zero drafter RAM on Rank 1).
+        const dspark: ?*dsp.Drafter = if (drafter_dir != null and m.rank == 0)
+            try dsp.Drafter.load(gpa, io, device, dir, drafter_dir.?, n_slots, context)
         else
             null;
         errdefer if (dspark) |d| d.deinit();
@@ -129,12 +131,20 @@ pub const Engine = struct {
         return e.dspark != null;
     }
 
+    pub fn hasConfidence(e: *const Engine) bool {
+        return if (e.dspark) |d| d.hasConfidence() else false;
+    }
+
     pub fn draftDepth(e: *const Engine) u32 {
         return if (e.dspark) |d| d.c.block_size - 1 else 0;
     }
 
     pub fn held(e: *const Engine, slot: u32) []const u32 {
         return e.slots[slot].held[0..e.slots[slot].held_len];
+    }
+
+    pub fn heldConf(e: *const Engine, slot: u32) []const f32 {
+        return e.slots[slot].held_conf[0..e.slots[slot].held_len];
     }
 
     fn tapHook(e: *const Engine) ?mdl.TapHook {
@@ -258,7 +268,7 @@ pub const Engine = struct {
             }
             const pending = q.follow[q.follow.len - 1];
             const depth = @min(q.depth, d.c.block_size - 1);
-            try d.propose(&e.m, q.slot, pending, s.len, depth, s.held[0..depth]);
+            try d.propose(&e.m, q.slot, pending, s.len, depth, s.held[0..depth], s.held_conf[0..depth]);
             s.held_len = depth;
         }
     }

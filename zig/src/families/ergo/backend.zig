@@ -75,6 +75,7 @@ pub const Backend = struct {
                 .first = firstFn,
                 .first_masked = firstMaskedFn,
                 .held = heldFn,
+                .probabilities = probabilitiesFn,
                 .queue = queue,
                 .read = read,
                 .verify = verify,
@@ -97,6 +98,7 @@ pub const Backend = struct {
             .gpu_tokens = false,
             .plain_guard = true,
             .drafts = b.e.draftDepth(),
+            .draft_probabilities = b.e.hasConfidence(),
             .draft_prior = if (has) &ergo_draft_prior else &.{},
             .window_costs = if (has) &b.costs else &.{},
             .mtp_step_ms = if (has) b.head_ms else 0,
@@ -144,6 +146,7 @@ pub const Backend = struct {
                 full = @min(full, ms(io, t0));
             }
             b.head_ms = @max(0.1, (full - one) / @as(f64, @floatFromInt(depth - 1)));
+            std.log.info("ergo cal: dspark 1={d:.1} ms, {d}={d:.1} ms (step={d:.2} ms)", .{ one, depth, full, b.head_ms });
         }
         fl.release(e, 0);
         b.timed = true;
@@ -270,6 +273,19 @@ pub const Backend = struct {
         @memcpy(out, h[0..out.len]);
     }
 
+    fn probabilitiesFn(ptr: *anyopaque, s: *Stream, out: []f64) anyerror!bool {
+        const b = self(ptr);
+        if (!b.e.hasConfidence()) return false;
+        const conf = b.e.heldConf(try b.slotOf(s));
+        if (conf.len == 0) return false;
+        var run: f64 = 1.0;
+        for (out, 0..) |*o, i| {
+            run *= if (i < conf.len) @as(f64, conf[i]) else 0.0;
+            o.* = run;
+        }
+        return true;
+    }
+
     fn queue(_: *anyopaque, _: *Stream, _: be.Feed, _: u64) anyerror!u64 {
         return error.Unsupported;
     }
@@ -341,10 +357,7 @@ pub const Backend = struct {
             for (path, 0..) |r, k| if (r != k) return error.TreeWindowsUnsupported;
             const slot = try b.slotOf(w.stream);
             const kept: u32 = @intCast(path.len);
-            if (b.e.alreadyKept(slot, kept)) {
-                try b.e.keep(slot, kept, false);
-                continue;
-            }
+            // Always replicate `.keep` to Rank 1 (Rank 0 skips re-absorbing if already absorbed early in draft).
             try fl.keep(b.e, slot, kept, w.stream.drafts);
         }
     }

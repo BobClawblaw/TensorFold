@@ -1,7 +1,7 @@
-//! Config parser and TP=2 BF16 Metal weight loader for Amazon-FMR/Ergo-dspark.
+//! Config parser and Rank-0 unsharded Q4/64 affine Metal weight loader for Amazon-FMR/Ergo-dspark.
 const std = @import("std");
 const mtl = @import("metal");
-const cfg = @import("config.zig");
+const q4 = @import("q4.zig");
 const ref = @import("ref.zig");
 const sr = @import("shard_reader.zig");
 
@@ -28,6 +28,8 @@ pub const DSparkConfig = struct {
     rope_theta: f32 = 1_000_000.0,
     rms_norm_eps: f32 = 1e-12,
     vocab_size: u32 = 262144,
+    enable_confidence_head: bool = false,
+    confidence_head_with_markov: bool = false,
     target_layers: [max_taps]u32 = .{ 1, 16, 31, 46, 61 },
 
     pub fn load(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !DSparkConfig {
@@ -70,6 +72,12 @@ pub const DSparkConfig = struct {
         if (o.get("vocab_size")) |v| if (v == .integer) {
             c.vocab_size = @intCast(v.integer);
         };
+        if (o.get("enable_confidence_head")) |v| if (v == .bool) {
+            c.enable_confidence_head = v.bool;
+        };
+        if (o.get("confidence_head_with_markov")) |v| if (v == .bool) {
+            c.confidence_head_with_markov = v.bool;
+        };
         if (o.get("rope_theta")) |v| c.rope_theta = floatOf(v, c.rope_theta);
         if (o.get("rms_norm_eps")) |v| c.rms_norm_eps = floatOf(v, c.rms_norm_eps);
         if (o.get("dflash_config")) |dfv| if (dfv == .object) {
@@ -80,6 +88,12 @@ pub const DSparkConfig = struct {
             if (df.get("markov_rank")) |v| if (v == .integer) {
                 c.markov_rank = @intCast(v.integer);
             };
+            if (df.get("enable_confidence_head")) |v| if (v == .bool) {
+                c.enable_confidence_head = v.bool;
+            };
+            if (df.get("confidence_head_with_markov")) |v| if (v == .bool) {
+                c.confidence_head_with_markov = v.bool;
+            };
             if (df.get("target_layer_ids")) |tv| if (tv == .array and tv.array.items.len == max_taps) {
                 for (tv.array.items, &c.target_layers) |item, *dst| {
                     if (item == .integer) dst.* = @intCast(item.integer);
@@ -88,19 +102,6 @@ pub const DSparkConfig = struct {
         };
         if (c.block_size < 2 or c.block_size > max_block or c.head_dim != 128) return error.UnsupportedDSparkConfig;
         return c;
-    }
-
-    pub fn qHeads(c: *const DSparkConfig, world: u32, rank: u32) cfg.Part {
-        return cfg.Config.slice(c.num_heads, world, rank);
-    }
-    pub fn kvHeads(c: *const DSparkConfig, world: u32, rank: u32) cfg.Part {
-        return cfg.Config.slice(c.num_kv_heads, world, rank);
-    }
-    pub fn mlpCols(c: *const DSparkConfig, world: u32, rank: u32) cfg.Part {
-        return cfg.Config.slice(c.intermediate_size, world, rank);
-    }
-    pub fn vocabRange(c: *const DSparkConfig, world: u32, rank: u32) cfg.Part {
-        return cfg.Config.slice(c.vocab_size, world, rank);
     }
 };
 
@@ -118,17 +119,17 @@ pub const Layer = struct {
     post_norm_off: usize,
     q_norm_off: usize,
     k_norm_off: usize,
-    q_proj: mtl.Buffer,
-    k_proj: mtl.Buffer,
-    v_proj: mtl.Buffer,
-    o_proj: mtl.Buffer,
-    gate_proj: mtl.Buffer,
-    up_proj: mtl.Buffer,
-    down_proj: mtl.Buffer,
+    q_proj: q4.Q4Matrix,
+    k_proj: q4.Q4Matrix,
+    v_proj: q4.Q4Matrix,
+    o_proj: q4.Q4Matrix,
+    gate_proj: q4.Q4Matrix,
+    up_proj: q4.Q4Matrix,
+    down_proj: q4.Q4Matrix,
 
     pub fn bytes(l: *const Layer) u64 {
-        return l.norms_buf.length() + l.q_proj.length() + l.k_proj.length() + l.v_proj.length() +
-            l.o_proj.length() + l.gate_proj.length() + l.up_proj.length() + l.down_proj.length();
+        return l.norms_buf.length() + l.q_proj.bytes() + l.k_proj.bytes() + l.v_proj.bytes() +
+            l.o_proj.bytes() + l.gate_proj.bytes() + l.up_proj.bytes() + l.down_proj.bytes();
     }
     pub fn deinit(l: *Layer) void {
         l.norms_buf.deinit();
@@ -143,15 +144,20 @@ pub const Layer = struct {
 };
 
 pub const Weights = struct {
-    fc: mtl.Buffer,
+    fc: q4.Q4Matrix,
     hidden_norm: mtl.Buffer,
     final_norm: mtl.Buffer,
+    lm_head: q4.Q4Matrix,
     markov_w1: mtl.Buffer,
     markov_w2: mtl.Buffer,
+    conf_w: ?mtl.Buffer = null,
+    conf_bias: f32 = 0.0,
     layers: []Layer,
 
     pub fn bytes(w: *const Weights) u64 {
-        var total: u64 = w.fc.length() + w.hidden_norm.length() + w.final_norm.length() + w.markov_w1.length() + w.markov_w2.length();
+        var total: u64 = w.fc.bytes() + w.hidden_norm.length() + w.final_norm.length() +
+            w.lm_head.bytes() + w.markov_w1.length() + w.markov_w2.length();
+        if (w.conf_w) |cw| total += cw.length();
         for (w.layers) |*l| total += l.bytes();
         return total;
     }
@@ -159,24 +165,24 @@ pub const Weights = struct {
         w.fc.deinit();
         w.hidden_norm.deinit();
         w.final_norm.deinit();
+        w.lm_head.deinit();
         w.markov_w1.deinit();
         w.markov_w2.deinit();
+        if (w.conf_w) |cw| cw.deinit();
         for (w.layers) |*l| l.deinit();
         gpa.free(w.layers);
     }
 };
 
-pub fn loadWeights(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: []const u8, c: *const DSparkConfig, world: u32, rank: u32) !Weights {
+pub fn loadWeights(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, target_dir: []const u8, dir: []const u8, c: *const DSparkConfig) !Weights {
     var ck = try sr.ShardReader.open(gpa, io, dir);
     defer ck.deinit();
     const opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
-    const H: usize = c.hidden_size;
-    const hd: usize = c.head_dim;
+    const H: u32 = c.hidden_size;
+    const hd: u32 = c.head_dim;
 
-    const fc_loc = try ck.get("fc.weight");
-    const fc = try device.buffer(align64(fc_loc.len), opts);
+    var fc = try q4.loadBf16AsQ4(gpa, device, &ck, "fc.weight", H, max_taps * H);
     errdefer fc.deinit();
-    try ck.read(fc_loc, fc.contents()[0..fc_loc.len]);
 
     const hidden_norm = try loadF32(gpa, device, &ck, "hidden_norm.weight", H);
     errdefer hidden_norm.deinit();
@@ -188,12 +194,25 @@ pub fn loadWeights(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: 
     errdefer markov_w1.deinit();
     try ck.read(w1_loc, markov_w1.contents()[0..w1_loc.len]);
 
-    const vp = c.vocabRange(world, rank);
     const w2_loc = try ck.get("markov_head.markov_w2.weight");
-    const w2_bytes = @as(usize, vp.len()) * c.markov_rank * 2;
-    const markov_w2 = try device.buffer(align64(w2_bytes), opts);
+    const markov_w2 = try device.buffer(align64(w2_loc.len), opts);
     errdefer markov_w2.deinit();
-    try ck.readSlice(w2_loc, @as(u64, vp.lo) * c.markov_rank * 2, markov_w2.contents()[0..w2_bytes]);
+    try ck.read(w2_loc, markov_w2.contents()[0..w2_loc.len]);
+
+    var conf_w: ?mtl.Buffer = null;
+    var conf_bias: f32 = 0.0;
+    if (c.enable_confidence_head and c.confidence_head_with_markov) {
+        if (ck.getOptional("confidence_head.proj.weight") != null) {
+            const cw_len: usize = @as(usize, H) + c.markov_rank;
+            conf_w = try loadF32(gpa, device, &ck, "confidence_head.proj.weight", cw_len);
+            if (ck.getOptional("confidence_head.proj.bias")) |bloc| {
+                var bval: [1]f32 = .{0.0};
+                try readF32Slice(gpa, &ck, bloc, &bval);
+                conf_bias = bval[0];
+            }
+        }
+    }
+    errdefer if (conf_w) |cw| cw.deinit();
 
     const layers = try gpa.alloc(Layer, c.num_layers);
     var loaded: usize = 0;
@@ -201,13 +220,13 @@ pub fn loadWeights(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: 
         for (layers[0..loaded]) |*l| l.deinit();
         gpa.free(layers);
     }
-    const qh = c.qHeads(world, rank);
-    const kvh = c.kvHeads(world, rank);
-    const mp = c.mlpCols(world, rank);
+    const qw = c.num_heads * hd;
+    const kvw = c.num_kv_heads * hd;
+    const mp = c.intermediate_size;
     var kbuf: [160]u8 = undefined;
 
     for (0..c.num_layers) |li| {
-        const nbytes = align64(H * 4) * 2 + align64(hd * 4) * 2;
+        const nbytes = align64(@as(usize, H) * 4) * 2 + align64(@as(usize, hd) * 4) * 2;
         const nbuf = try device.buffer(nbytes, opts);
         errdefer nbuf.deinit();
         var off: usize = 0;
@@ -216,19 +235,19 @@ pub fn loadWeights(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: 
         const q_norm_off = try putF32(gpa, &ck, nbuf, &off, try fmt(&kbuf, "layers.{d}.self_attn.q_norm.weight", .{li}), hd);
         const k_norm_off = try putF32(gpa, &ck, nbuf, &off, try fmt(&kbuf, "layers.{d}.self_attn.k_norm.weight", .{li}), hd);
 
-        const q_proj = try loadRowsBf16(device, &ck, try fmt(&kbuf, "layers.{d}.self_attn.q_proj.weight", .{li}), @as(usize, qh.lo) * hd, @as(usize, qh.len()) * hd, H);
+        var q_proj = try q4.loadBf16AsQ4(gpa, device, &ck, try fmt(&kbuf, "layers.{d}.self_attn.q_proj.weight", .{li}), qw, H);
         errdefer q_proj.deinit();
-        const k_proj = try loadRowsBf16(device, &ck, try fmt(&kbuf, "layers.{d}.self_attn.k_proj.weight", .{li}), @as(usize, kvh.lo) * hd, @as(usize, kvh.len()) * hd, H);
+        var k_proj = try q4.loadBf16AsQ4(gpa, device, &ck, try fmt(&kbuf, "layers.{d}.self_attn.k_proj.weight", .{li}), kvw, H);
         errdefer k_proj.deinit();
-        const v_proj = try loadRowsBf16(device, &ck, try fmt(&kbuf, "layers.{d}.self_attn.v_proj.weight", .{li}), @as(usize, kvh.lo) * hd, @as(usize, kvh.len()) * hd, H);
+        var v_proj = try q4.loadBf16AsQ4(gpa, device, &ck, try fmt(&kbuf, "layers.{d}.self_attn.v_proj.weight", .{li}), kvw, H);
         errdefer v_proj.deinit();
-        const o_proj = try loadColsBf16(gpa, device, &ck, try fmt(&kbuf, "layers.{d}.self_attn.o_proj.weight", .{li}), H, @as(usize, c.num_heads) * hd, @as(usize, qh.lo) * hd, @as(usize, qh.len()) * hd);
+        var o_proj = try q4.loadBf16AsQ4(gpa, device, &ck, try fmt(&kbuf, "layers.{d}.self_attn.o_proj.weight", .{li}), H, qw);
         errdefer o_proj.deinit();
-        const gate_proj = try loadRowsBf16(device, &ck, try fmt(&kbuf, "layers.{d}.mlp.gate_proj.weight", .{li}), mp.lo, mp.len(), H);
+        var gate_proj = try q4.loadBf16AsQ4(gpa, device, &ck, try fmt(&kbuf, "layers.{d}.mlp.gate_proj.weight", .{li}), mp, H);
         errdefer gate_proj.deinit();
-        const up_proj = try loadRowsBf16(device, &ck, try fmt(&kbuf, "layers.{d}.mlp.up_proj.weight", .{li}), mp.lo, mp.len(), H);
+        var up_proj = try q4.loadBf16AsQ4(gpa, device, &ck, try fmt(&kbuf, "layers.{d}.mlp.up_proj.weight", .{li}), mp, H);
         errdefer up_proj.deinit();
-        const down_proj = try loadColsBf16(gpa, device, &ck, try fmt(&kbuf, "layers.{d}.mlp.down_proj.weight", .{li}), H, c.intermediate_size, mp.lo, mp.len());
+        var down_proj = try q4.loadBf16AsQ4(gpa, device, &ck, try fmt(&kbuf, "layers.{d}.mlp.down_proj.weight", .{li}), H, mp);
         errdefer down_proj.deinit();
 
         layers[li] = .{
@@ -248,7 +267,30 @@ pub fn loadWeights(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: 
         loaded += 1;
     }
     ck.releaseTouched();
-    return .{ .fc = fc, .hidden_norm = hidden_norm, .final_norm = final_norm, .markov_w1 = markov_w1, .markov_w2 = markov_w2, .layers = layers };
+
+    // Draft-only full unsharded Q4/64 LM head from target checkpoint (target keeps untouched BF16 TP=2 lm_head).
+    var tck = try sr.ShardReader.open(gpa, io, target_dir);
+    defer tck.deinit();
+    const head_loc = tck.getOptional("output.weight") orelse try tck.get("lm_head.weight");
+    const lm_head = try q4.loadLocBf16AsQ4(gpa, device, &tck, head_loc, c.vocab_size, H);
+    tck.releaseTouched();
+
+    const w: Weights = .{
+        .fc = fc,
+        .hidden_norm = hidden_norm,
+        .final_norm = final_norm,
+        .lm_head = lm_head,
+        .markov_w1 = markov_w1,
+        .markov_w2 = markov_w2,
+        .conf_w = conf_w,
+        .conf_bias = conf_bias,
+        .layers = layers,
+    };
+    std.log.info("ergo dspark: loaded Rank-0 Q4/64 drafter ({d:.2} GiB, confidence_head={s})", .{
+        @as(f64, @floatFromInt(w.bytes())) / (1024.0 * 1024.0 * 1024.0),
+        if (conf_w != null) "on" else "off",
+    });
+    return w;
 }
 
 fn fmt(buf: *[160]u8, comptime f: []const u8, args: anytype) ![]const u8 {
@@ -263,44 +305,22 @@ fn loadF32(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.ShardReader
     return buf;
 }
 
+fn readF32Slice(gpa: std.mem.Allocator, ck: *const sr.ShardReader, loc: sr.TensorLoc, dst: []f32) !void {
+    if (loc.dtype == .f32) {
+        try ck.read(loc, std.mem.sliceAsBytes(dst));
+    } else if (loc.dtype == .bf16) {
+        const tmp = try gpa.alloc(u16, dst.len);
+        defer gpa.free(tmp);
+        try ck.read(loc, std.mem.sliceAsBytes(tmp));
+        for (tmp, dst) |b, *d| d.* = ref.bf16ToF32(b);
+    } else return error.UnsupportedDtype;
+}
+
 fn putF32(gpa: std.mem.Allocator, ck: *const sr.ShardReader, dst_buf: mtl.Buffer, off: *usize, name: []const u8, n: usize) !usize {
     const loc = try ck.get(name);
     const start = off.*;
     const dst: [*]f32 = @ptrCast(@alignCast(dst_buf.contents() + start));
-    if (loc.dtype == .f32) {
-        try ck.read(loc, std.mem.sliceAsBytes(dst[0..n]));
-    } else if (loc.dtype == .bf16) {
-        const tmp = try gpa.alloc(u16, n);
-        defer gpa.free(tmp);
-        try ck.read(loc, std.mem.sliceAsBytes(tmp));
-        for (tmp, dst[0..n]) |b, *d| d.* = ref.bf16ToF32(b);
-    } else return error.UnsupportedDtype;
+    try readF32Slice(gpa, ck, loc, dst[0..n]);
     off.* = start + align64(n * 4);
     return start;
-}
-
-fn loadRowsBf16(device: mtl.Device, ck: *const sr.ShardReader, name: []const u8, row_lo: usize, rows: usize, cols: usize) !mtl.Buffer {
-    const loc = try ck.get(name);
-    const nbytes = rows * cols * 2;
-    const buf = try device.buffer(align64(nbytes), mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
-    errdefer buf.deinit();
-    try ck.readSlice(loc, @as(u64, row_lo) * cols * 2, buf.contents()[0..nbytes]);
-    return buf;
-}
-
-fn loadColsBf16(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.ShardReader, name: []const u8, rows: usize, total_cols: usize, col_lo: usize, cols: usize) !mtl.Buffer {
-    const loc = try ck.get(name);
-    const buf = try device.buffer(align64(rows * cols * 2), mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
-    errdefer buf.deinit();
-    if (col_lo == 0 and cols == total_cols) {
-        try ck.read(loc, buf.contents()[0 .. rows * cols * 2]);
-        return buf;
-    }
-    const full = try gpa.alloc(u8, rows * total_cols * 2);
-    defer gpa.free(full);
-    try ck.read(loc, full);
-    for (0..rows) |r| {
-        @memcpy(buf.contents()[r * cols * 2 ..][0 .. cols * 2], full[r * total_cols * 2 ..][col_lo * 2 ..][0 .. cols * 2]);
-    }
-    return buf;
 }

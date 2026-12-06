@@ -345,12 +345,11 @@ kernel void ergo_bf16_gemm(const device bfloat* x [[buffer(0)]], const device bf
   }
 }
 
-inline float4 ergo_load_peer4(device atomic_uint* peer, ulong at4) {
-  const ulong b = at4 << 2;
-  return float4(as_type<float>(atomic_load_explicit(&peer[b], memory_order_relaxed)),
-                as_type<float>(atomic_load_explicit(&peer[b + 1u], memory_order_relaxed)),
-                as_type<float>(atomic_load_explicit(&peer[b + 2u], memory_order_relaxed)),
-                as_type<float>(atomic_load_explicit(&peer[b + 3u], memory_order_relaxed)));
+inline float4 ergo_load_peer4_bf16(device atomic_uint* peer, ulong at4) {
+  const ulong b = at4 << 1;
+  uint w0 = atomic_load_explicit(&peer[b], memory_order_relaxed);
+  uint w1 = atomic_load_explicit(&peer[b + 1u], memory_order_relaxed);
+  return float4(float2(as_type<bfloat2>(w0)), float2(as_type<bfloat2>(w1)));
 }
 
 struct ErgoResidualArgs {
@@ -424,8 +423,8 @@ kernel void ergo_residual_norm_single(const device float* branch_f32 [[buffer(0)
   }
 }
 
-// Fused 2-Mac 1024-thread atomic-coherent peer read + optional shared RMSNorm + spherical residual + next norm.
-kernel void ergo_pair_residual_norm(const device float* mine [[buffer(0)]], device atomic_uint* peer [[buffer(1)]],
+// Fused 2-Mac 1024-thread atomic-coherent BF16 peer read + optional shared RMSNorm + spherical residual + next norm.
+kernel void ergo_pair_residual_norm(const device bfloat* mine [[buffer(0)]], device atomic_uint* peer [[buffer(1)]],
                                     const device float* shared_scale [[buffer(2)]], const device float* post_w [[buffer(3)]],
                                     const device float* res_scale [[buffer(4)]], const device float* next_w [[buffer(5)]],
                                     device float* residual [[buffer(6)]], device bfloat* next_in [[buffer(7)]],
@@ -437,7 +436,7 @@ kernel void ergo_pair_residual_norm(const device float* mine [[buffer(0)]], devi
   const uint H = a.hidden, h4 = H >> 2;
   const ulong off4 = (ulong(row) * H) >> 2, sh4 = (ulong(a.rows) * H) >> 2;
   threadgroup float sh[32];
-  const device float4* m4 = (const device float4*)mine;
+  const device bfloat4* m4 = (const device bfloat4*)mine;
   const device float4 *ss4 = (const device float4*)shared_scale, *pw4 = (const device float4*)post_w;
   const device float4 *rs4 = (const device float4*)res_scale, *nw4 = (const device float4*)next_w;
   device float4* res4 = (device float4*)residual;
@@ -449,10 +448,10 @@ kernel void ergo_pair_residual_norm(const device float* mine [[buffer(0)]], devi
     uint i = tid + j * 1024u;
     if (i < h4) {
       ulong at = off4 + i;
-      float4 mv = m4[at], pv = ergo_load_peer4(peer, at);
+      float4 mv = float4(m4[at]), pv = ergo_load_peer4_bf16(peer, at);
       bv[j] = float4(bfloat4(a.rank == 0 ? (mv + pv) : (pv + mv)));
       if (a.has_shared != 0) {
-        float4 smv = m4[sh4 + at], spv = ergo_load_peer4(peer, sh4 + at);
+        float4 smv = float4(m4[sh4 + at]), spv = ergo_load_peer4_bf16(peer, sh4 + at);
         sv[j] = float4(bfloat4(a.rank == 0 ? (smv + spv) : (spv + smv)));
         sq_s = ergo_fma4(sv[j], sv[j], sq_s);
       }

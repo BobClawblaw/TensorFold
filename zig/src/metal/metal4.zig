@@ -11,12 +11,6 @@ const heap = std.heap.c_allocator;
 /// Apple's unfair lock; off Apple, a stand-in lets host tests analyze the compiled-out path.
 const darwin = @import("builtin").os.tag.isDarwin();
 const Lock = if (darwin) std.c.os_unfair_lock else struct {};
-fn hold(lock: *Lock) void {
-    if (darwin) std.c.os_unfair_lock_lock(lock);
-}
-fn releaseLock(lock: *Lock) void {
-    if (darwin) std.c.os_unfair_lock_unlock(lock);
-}
 
 /// Enabled by root `tf_metal4 = true` or tests; elsewhere this wrapper is compiled out.
 pub const enabled = @import("builtin").is_test or (@hasDecl(@import("root"), "tf_metal4") and @import("root").tf_metal4);
@@ -185,7 +179,10 @@ pub const Slot = struct {
     }
 
     pub fn commit(s: *Slot) void {
-        s.q.commit(s);
+        s.q.commitMode(s, true);
+    }
+    pub fn commitBare(s: *Slot) void {
+        s.q.commitMode(s, false);
     }
 
     /// Blocks until use `use` of this slot completed, or `ms` ran out (false); at once for a later or uncommitted use.
@@ -384,11 +381,10 @@ pub const State = struct {
     }
 
     fn lock(q: *State) void {
-        hold(&q.lock_word);
+        if (darwin) std.c.os_unfair_lock_lock(&q.lock_word);
     }
-
     fn unlock(q: *State) void {
-        releaseLock(&q.lock_word);
+        if (darwin) std.c.os_unfair_lock_unlock(&q.lock_word);
     }
 
     /// The next slot, begun: its previous use has completed (it is waited for if not) and its allocator is reset.
@@ -416,11 +412,11 @@ pub const State = struct {
         return s;
     }
 
-    fn commit(q: *State, s: *Slot) void {
+    fn commitMode(q: *State, s: *Slot, with_feedback: bool) void {
         objc.msg(void, s.cb, "endCommandBuffer", .{});
-        const options = objc.msg(Id, objc.msg(Id, objc.class("MTL4CommitOptions"), "alloc", .{}), "init", .{});
-        defer objc.release(options);
-        objc.msg(void, options, "addFeedbackHandler:", .{&s.block});
+        const options: ?Id = if (with_feedback) objc.msg(Id, objc.msg(Id, objc.class("MTL4CommitOptions"), "alloc", .{}), "init", .{}) else null;
+        if (options) |o| objc.msg(void, o, "addFeedbackHandler:", .{&s.block});
+        defer if (options) |o| objc.release(o);
         q.lock();
         defer q.unlock();
         if (q.set_dirty) {
@@ -431,10 +427,13 @@ pub const State = struct {
         }
         for (s.waits[0..s.nwaits]) |w| objc.msg(void, q.queue, "waitForEvent:value:", .{ w.id, w.value });
         const list = [1]Id{s.cb};
-        objc.msg(void, q.queue, "commit:count:options:", .{ @as([*]const Id, &list), @as(usize, 1), options });
+        if (options) |o|
+            objc.msg(void, q.queue, "commit:count:options:", .{ @as([*]const Id, &list), @as(usize, 1), o })
+        else
+            objc.msg(void, q.queue, "commit:count:", .{ @as([*]const Id, &list), @as(usize, 1) });
         q.tick += 1;
         s.value = q.tick;
-        s.commits += 1;
+        if (with_feedback) s.commits += 1;
         s.open = false;
         q.unsent -= 1;
         objc.msg(void, q.queue, "signalEvent:value:", .{ q.event, q.tick });

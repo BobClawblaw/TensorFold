@@ -148,6 +148,13 @@ pub const CommandBuffer = struct {
         objc.msg(void, self.id, "commit", .{});
     }
 
+    pub fn commitBare(self: CommandBuffer) void {
+        @import("phase_trace.zig").submitted(self);
+        @import("pass_metrics.zig").commit();
+        if (self.slot()) |s| return s.commitBare();
+        objc.msg(void, self.id, "commit", .{});
+    }
+
     /// Until the buffer completed or failed; a GPU that never signals stops the process by name, never hangs a thread.
     pub fn wait(self: CommandBuffer) void {
         self.waitWithin(wait_ms) catch |err| std.debug.panic("{s}: a Metal command buffer did not complete within {d} s: the GPU stopped signalling; restart the process", .{ @errorName(err), wait_ms / 1000 });

@@ -157,6 +157,9 @@ pub const Model = struct {
 
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
+        const rname: []const u8 = if (is_prefill) "ergo_prefill" else if (rows == 1) "ergo_decode_1" else if (rows <= 8) "ergo_decode_draft" else "ergo_decode_batch";
+        m.queue.roundBegin(rname);
+        defer m.queue.roundEnd();
         var cb = m.queue.commandBuffer();
         var enc = cb.compute(.concurrent);
 

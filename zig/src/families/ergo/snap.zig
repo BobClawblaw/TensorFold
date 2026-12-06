@@ -20,7 +20,7 @@ pub fn bytes(e: *const Engine, at: u32) u64 {
     const global_b: u64 = @as(u64, e.m.c.globalLayerCount()) * 2 * @as(u64, at) * row_b;
     var ds_b: u64 = 0;
     if (e.dspark) |d| {
-        const ds_kvh: u64 = d.c.kvHeads(d.world, d.rank).len();
+        const ds_kvh: u64 = d.c.num_kv_heads;
         const ds_row_b: u64 = ds_kvh * d.c.head_dim * 2;
         const ds_rows: u64 = @min(at, d.ring_size);
         ds_b = @as(u64, d.c.num_layers) * 2 * ds_rows * ds_row_b;
@@ -63,7 +63,7 @@ fn copy(e: *Engine, slot: u32, at: u32, buf: mtl.Buffer, out: bool) !void {
         off += 2 * global_bytes;
     }
     if (e.dspark) |d| {
-        const ds_kvh: usize = d.c.kvHeads(d.world, d.rank).len();
+        const ds_kvh: usize = d.c.num_kv_heads;
         const ds_row_b: usize = ds_kvh * d.c.head_dim * 2;
         const ds_rows: usize = @min(at, d.ring_size);
         const ds_bytes: usize = ds_rows * ds_row_b;
