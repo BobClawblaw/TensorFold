@@ -235,8 +235,26 @@ pub const Kernels = struct {
         out_n: u32,
         out_f32: bool,
     ) void {
+        k.bf16LinearMode(e, x, x_off, w, w_off, y, y_off, rows, in_k, out_n, out_f32, false);
+    }
+
+    pub fn bf16LinearMode(
+        k: *const Kernels,
+        e: mtl.ComputeEncoder,
+        x: mtl.Buffer,
+        x_off: usize,
+        w: mtl.Buffer,
+        w_off: usize,
+        y: mtl.Buffer,
+        y_off: usize,
+        rows: u32,
+        in_k: u32,
+        out_n: u32,
+        out_f32: bool,
+        force_gemm: bool,
+    ) void {
         const args: LinearArgs = .{ .rows = rows, .k = in_k, .n = out_n, .out_f32 = @intFromBool(out_f32) };
-        if (rows > 8) {
+        if (force_gemm or rows > 16) {
             if (k.bf16_gemm_m4) |p| {
                 const max_i32: u64 = std.math.maxInt(i32);
                 if (@as(u64, out_n) * @as(u64, in_k) <= max_i32 and @as(u64, rows) * @as(u64, out_n) <= max_i32 and @as(u64, rows) * @as(u64, in_k) <= max_i32) {
@@ -256,13 +274,21 @@ pub const Kernels = struct {
             e.setValue(args, 3);
             e.dispatchGroups(.{ .width = (out_n + 31) / 32, .height = (rows + 31) / 32 }, .{ .width = 128 });
         } else {
-            const nsg: u32 = if (rows == 1) 2 else if (rows <= 5) 8 else 4;
-            e.setPipeline(k.bf16_linear);
-            e.setBuffer(x, x_off, 0);
-            e.setBuffer(w, w_off, 1);
-            e.setBuffer(y, y_off, 2);
-            e.setValue(args, 3);
-            e.dispatchGroups(.{ .width = (out_n + nsg - 1) / nsg, .height = 1 }, .{ .width = nsg * 32 });
+            // Decode rows 1..16: slice into <=8-row bf16_linear dispatches (0-ULP exact to rows=1 and faster at 9..16).
+            const y_elem: usize = if (out_f32) 4 else 2;
+            var done: u32 = 0;
+            while (done < rows) {
+                const chunk: u32 = @min(8, rows - done);
+                const nsg: u32 = if (chunk == 1) 2 else if (chunk <= 5) 8 else 4;
+                const ca: LinearArgs = .{ .rows = chunk, .k = in_k, .n = out_n, .out_f32 = @intFromBool(out_f32) };
+                e.setPipeline(k.bf16_linear);
+                e.setBuffer(x, x_off + @as(usize, done) * in_k * 2, 0);
+                e.setBuffer(w, w_off, 1);
+                e.setBuffer(y, y_off + @as(usize, done) * out_n * y_elem, 2);
+                e.setValue(ca, 3);
+                e.dispatchGroups(.{ .width = (out_n + nsg - 1) / nsg, .height = 1 }, .{ .width = nsg * 32 });
+                done += chunk;
+            }
         }
     }
 

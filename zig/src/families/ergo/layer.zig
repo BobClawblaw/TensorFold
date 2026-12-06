@@ -25,7 +25,7 @@ pub fn encode(
     world: u32,
     rank: u32,
     rows: u32,
-    contiguous_prefill: bool,
+    is_prefill: bool,
 ) !void {
     var enc = enc_ptr.*;
     defer enc_ptr.* = enc;
@@ -38,7 +38,7 @@ pub fn encode(
     const qk_scale: f32 = if (l.is_local) 0.0 else ref.qkScale(c.global_attention_scale);
 
     // 1. Attention: wqkv -> QK-norm + RoPE/NoPE -> Flash GQA -> wo (TP=2 row-sharded -> FP32 partial)
-    K.bf16Linear(enc, s.normed_bf16, 0, l.wqkv, 0, s.qkv_bf16, 0, rows, H, qkv_stride, false);
+    K.bf16LinearMode(enc, s.normed_bf16, 0, l.wqkv, 0, s.qkv_bf16, 0, rows, H, qkv_stride, false, is_prefill);
     enc.barrier();
 
     const k_buf = if (l.is_local) kv.local_k else kv.global_k;
@@ -72,7 +72,7 @@ pub fn encode(
     enc.dispatchGroups(.{ .width = qh + kvh, .height = rows }, .{ .width = 32 });
     enc.barrier();
 
-    const use_prefill_attn = contiguous_prefill and K.flash_attn_prefill_m4 != null;
+    const use_prefill_attn = is_prefill and K.flash_attn_prefill_m4 != null;
     enc.setPipeline(if (use_prefill_attn) K.flash_attn_prefill_m4.? else K.flash_attn);
     enc.setBuffer(s.q_bf16, 0, 0);
     enc.setBuffer(k_buf, kv_off, 1);
@@ -95,7 +95,7 @@ pub fn encode(
     // 2. Output projection wo -> pair.part() (or s.delta_f32) + Spherical Residual Boundary 1 -> ffn_norm
     const attn_dst_buf = if (pair) |p| p.part().buf else s.delta_f32;
     const attn_dst_off = if (pair) |p| p.part().off else 0;
-    K.bf16Linear(enc, s.attn_out_bf16, 0, l.wo, 0, attn_dst_buf, attn_dst_off, rows, qh * hd, H, true);
+    K.bf16LinearMode(enc, s.attn_out_bf16, 0, l.wo, 0, attn_dst_buf, attn_dst_off, rows, qh * hd, H, true, is_prefill);
     enc.barrier();
 
     if (pair) |p| {
@@ -129,7 +129,7 @@ pub fn encode(
     // 3. Feed-Forward: L0 Dense ReLU^2 (TP=2) or L1..L63 MoE (EP=2) + Shared Expert (TP=2)
     if (!l.is_moe) {
         const dense_w = c.denseCols(world, rank).len();
-        K.bf16Linear(enc, s.normed_bf16, 0, l.ffn_up, 0, s.dense_act_bf16, 0, rows, H, dense_w, false);
+        K.bf16LinearMode(enc, s.normed_bf16, 0, l.ffn_up, 0, s.dense_act_bf16, 0, rows, H, dense_w, false, is_prefill);
         enc.barrier();
         const cnt: u32 = rows * dense_w;
         enc.setPipeline(K.relu2);
@@ -141,7 +141,7 @@ pub fn encode(
 
         const dn_buf = if (pair) |p| p.part().buf else s.delta_f32;
         const dn_off = if (pair) |p| p.part().off else 0;
-        K.bf16Linear(enc, s.dense_act_bf16, 0, l.ffn_down, 0, dn_buf, dn_off, rows, dense_w, H, true);
+        K.bf16LinearMode(enc, s.dense_act_bf16, 0, l.ffn_down, 0, dn_buf, dn_off, rows, dense_w, H, true, is_prefill);
         enc.barrier();
 
         if (pair) |p| {
@@ -161,7 +161,7 @@ pub fn encode(
     const sh_cnt: u32 = rows * sh_w;
     const sh_dst_buf = if (pair) |p| p.part().buf else s.shared_f32;
     const sh_dst_off = if (pair) |p| p.part().off + @as(usize, rows) * H * 4 else 0;
-    K.bf16Linear(enc, s.normed_bf16, 0, l.norms_buf, l.gate_t_off, s.router_logits, 0, rows, H, c.num_experts, true);
+    K.bf16LinearMode(enc, s.normed_bf16, 0, l.norms_buf, l.gate_t_off, s.router_logits, 0, rows, H, c.num_experts, true, is_prefill);
     enc.barrier();
     enc.setPipeline(K.router);
     enc.setBuffer(s.router_logits, 0, 0);
@@ -192,10 +192,10 @@ pub fn encode(
             enc.dispatchThreads(.{ .width = pairs }, .{ .width = 256 });
             enc.barrier();
 
-            try encodeExl3Pair(K, enc, l, xm, c, s, rows, sh_w, sh_cnt, sh_dst_buf, sh_dst_off);
+            try encodeExl3Pair(K, enc, l, xm, c, s, rows, sh_w, sh_cnt, sh_dst_buf, sh_dst_off, is_prefill);
         },
         .mxfp4 => |*mm| {
-            K.bf16Linear(enc, s.normed_bf16, 0, l.ffn_up, 0, s.dense_act_bf16, 0, rows, H, sh_w, false);
+            K.bf16LinearMode(enc, s.normed_bf16, 0, l.ffn_up, 0, s.dense_act_bf16, 0, rows, H, sh_w, false, is_prefill);
             enc.setPipeline(K.mxfp4_routed);
             enc.setBuffer(s.normed_bf16, 0, 0);
             enc.setBuffer(mm.up_blocks, 0, 1);
@@ -213,7 +213,7 @@ pub fn encode(
             enc.dispatchThreads(.{ .width = sh_cnt }, .{ .width = 256 });
             enc.barrier();
 
-            K.bf16Linear(enc, s.dense_act_bf16, 0, l.ffn_down, 0, sh_dst_buf, sh_dst_off, rows, sh_w, H, true);
+            K.bf16LinearMode(enc, s.dense_act_bf16, 0, l.ffn_down, 0, sh_dst_buf, sh_dst_off, rows, sh_w, H, true, is_prefill);
             enc.setPipeline(K.mxfp4_routed);
             enc.setBuffer(s.moe_act_bf16, 0, 0);
             enc.setBuffer(mm.down_blocks, 0, 1);
@@ -305,6 +305,7 @@ fn encodeExl3Pair(
     sh_cnt: u32,
     sh_dst_buf: mtl.Buffer,
     sh_dst_off: usize,
+    is_prefill: bool,
 ) !void {
     const H: u32 = c.hidden_size;
     const inter: u32 = c.moe_intermediate_size;
@@ -332,7 +333,7 @@ fn encodeExl3Pair(
     enc.setBuffer(s.exl3_scratch, up_sums_off, 3);
     enc.setValue(kn.Exl3MatArgs{ .k = H, .n = inter }, 4);
     enc.dispatchIndirect(s.moe_group, 0, .{ .width = sel.tg });
-    K.bf16Linear(enc, s.normed_bf16, 0, l.ffn_up, 0, s.dense_act_bf16, 0, rows, H, sh_w, false);
+    K.bf16LinearMode(enc, s.normed_bf16, 0, l.ffn_up, 0, s.dense_act_bf16, 0, rows, H, sh_w, false, is_prefill);
     enc.barrier();
 
     if (inter <= H) {
@@ -377,7 +378,7 @@ fn encodeExl3Pair(
     enc.setBuffer(s.exl3_scratch, dn_sums_off, 3);
     enc.setValue(kn.Exl3MatArgs{ .k = inter, .n = H }, 4);
     enc.dispatchIndirect(s.moe_group, 16, .{ .width = sel.tg });
-    K.bf16Linear(enc, s.dense_act_bf16, 0, l.ffn_down, 0, sh_dst_buf, sh_dst_off, rows, sh_w, H, true);
+    K.bf16LinearMode(enc, s.dense_act_bf16, 0, l.ffn_down, 0, sh_dst_buf, sh_dst_off, rows, sh_w, H, true, is_prefill);
     enc.barrier();
 
     encodeExl3RotateOut(K, enc, dn_exp, s.exl3_scratch, dn_sums_off, s.moe_out_f32, s.router_local_ids, pairs, 1, inter, H, true);

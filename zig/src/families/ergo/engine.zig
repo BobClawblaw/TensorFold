@@ -182,7 +182,7 @@ pub const Engine = struct {
         const is_last = (at + n == s.prompt.items.len);
         const want = is_last or every;
         var pick: [gpu.prompt_rows]u32 = undefined;
-        try e.m.forward(s.prompt.items[at .. at + n], pos_buf[0..n], seq_buf[0..n], slot_buf[0..n], want, every, want and gather_logits, e.tapHook(), if (want and !gather_logits) pick[0..n] else null);
+        try e.m.forward(s.prompt.items[at .. at + n], pos_buf[0..n], seq_buf[0..n], slot_buf[0..n], want, every, want and gather_logits, true, e.tapHook(), if (want and !gather_logits) pick[0..n] else null);
         if (e.dspark) |d| try d.absorb(&e.m, slot, at, 0, n);
         s.len = at + n;
         if (!want or gather_logits) return null;
@@ -214,17 +214,17 @@ pub const Engine = struct {
                 total += 1;
             }
         }
-        try e.m.forward(toks[0..total], pos[0..total], seq[0..total], sl[0..total], true, true, gather_logits, e.tapHook(), if (gather_logits) null else out[0..total]);
+        try e.m.forward(toks[0..total], pos[0..total], seq[0..total], sl[0..total], true, true, gather_logits, false, e.tapHook(), if (gather_logits) null else out[0..total]);
     }
 
-    pub fn keep(e: *Engine, slot: u32, kept: u32) !void {
+    pub fn keep(e: *Engine, slot: u32, kept: u32, absorb: bool) !void {
         if (slot >= e.slots.len) return error.BadSlot;
         var s = &e.slots[slot];
         if (s.open == 0 or kept > s.open) return error.InvalidKeep;
-        if (e.dspark) |d| {
+        if (absorb) if (e.dspark) |d| {
             const tap_row_bytes: usize = dw.max_taps * @as(usize, e.m.c.hidden_size) * 2;
             try d.absorb(&e.m, slot, s.len, @as(usize, s.win_row) * tap_row_bytes, kept);
-        }
+        };
         s.len += kept;
         s.open = 0;
     }

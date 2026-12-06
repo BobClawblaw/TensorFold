@@ -123,12 +123,12 @@ pub const Backend = struct {
         var picks: [R]u32 = undefined;
         // Warmup window before timing so weights and pipelines are hot.
         try fl.window(e, &.{.{ .slot = 0, .tokens = toks[0..1] }}, &picks, false);
-        try fl.keep(e, 0, 1);
+        try fl.keep(e, 0, 1, true);
         for (0..CAL_MAX) |w| {
             const t0 = std.Io.Clock.awake.now(io);
             try fl.window(e, &.{.{ .slot = 0, .tokens = toks[0 .. w + 1] }}, &picks, false);
             b.costs[w] = .{ .width = @intCast(w + 1), .ms = ms(io, t0) };
-            try fl.keep(e, 0, 1);
+            try fl.keep(e, 0, 1, true);
             std.log.info("ergo cal: width {d} = {d:.1} ms", .{ w + 1, b.costs[w].ms });
         }
         const depth = e.draftDepth();
@@ -339,7 +339,7 @@ pub const Backend = struct {
         const b = self(ptr);
         for (windows, paths) |w, path| {
             for (path, 0..) |r, k| if (r != k) return error.TreeWindowsUnsupported;
-            try fl.keep(b.e, try b.slotOf(w.stream), @intCast(path.len));
+            try fl.keep(b.e, try b.slotOf(w.stream), @intCast(path.len), w.stream.drafts);
         }
     }
 

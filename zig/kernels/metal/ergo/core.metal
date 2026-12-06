@@ -26,7 +26,9 @@ inline float ergo_tg_sum32(float v, threadgroup float* sh, ushort sg, ushort lan
     if (lane == 0) sh[0] = tot;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  return sh[0];
+  float res = sh[0];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return res;
 }
 
 inline float2 ergo_spherical2(float s) {

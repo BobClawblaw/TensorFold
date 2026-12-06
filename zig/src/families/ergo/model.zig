@@ -134,6 +134,7 @@ pub const Model = struct {
         want_logits: bool,
         all_row_logits: bool,
         gather_logits: bool,
+        is_prefill: bool,
         taps: ?TapHook,
         picks_out: ?[]u32,
     ) !void {
@@ -145,8 +146,9 @@ pub const Model = struct {
         @memcpy(m.scratch.slots.slice(u32, rows), slots);
         ref.ropeTable(m.scratch.cos_sin.slice([2]f32, @as(usize, rows) * (m.c.head_dim / 2)), positions, m.c.head_dim, m.c.rope_theta);
 
+        // Prefill chunks always use the tiled prefill kernels (even cached tails < 16) for 0-ULP cold/cached parity.
         const contiguous_prefill = blk: {
-            if (rows < 16) break :blk false;
+            if (!is_prefill) break :blk false;
             const s0 = slots[0];
             const l0 = seq_lens[0];
             for (1..rows) |i| if (slots[i] != s0 or seq_lens[i] != l0 + @as(u32, @intCast(i))) break :blk false;

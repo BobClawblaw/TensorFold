@@ -49,13 +49,13 @@ pub fn window(e: *Engine, wins: []const eng.Win, out: []u32, gather_logits: bool
     try e.window(wins, out, gather_logits);
 }
 
-pub fn keep(e: *Engine, i: u32, kept: u32) !void {
+pub fn keep(e: *Engine, i: u32, kept: u32, absorb: bool) !void {
     if (e.pair != null) {
         e.words.clearRetainingCapacity();
-        try put(e, &.{ i, kept });
+        try put(e, &.{ i, kept, @intFromBool(absorb) });
         try send(e, .keep);
     }
-    try e.keep(i, kept);
+    try e.keep(i, kept, absorb);
 }
 
 pub fn draft(e: *Engine, reqs: []const eng.Draft) !void {
@@ -153,7 +153,7 @@ pub fn follow(e: *Engine) !void {
                 }
                 break :blk e.window(wins[0..n], &out, gather);
             },
-            .keep => e.keep(try r.one(), try r.one()),
+            .keep => e.keep(try r.one(), try r.one(), (try r.one()) != 0),
             .draft => blk: {
                 const n = try r.one();
                 if (n == 0 or n > R) return error.CommandOutOfStep;
